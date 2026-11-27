@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_v1_router
 from app.core.config import settings
 from app.db.session import engine
+from app.integrations.pihole.client import pihole_adapter
 
 
 @asynccontextmanager
@@ -20,11 +21,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     Manage startup and shutdown lifecycle events for FastAPI.
 
-    Ensures the SQLAlchemy database connection pool closes cleanly when the server stops.
+    Ensures database and Pi-hole HTTP client pools close cleanly when the server stops.
     """
     # Code before `yield` runs on startup
     yield
-    # Dispose pooled PostgreSQL connections cleanly on shutdown
+    # Dispose pooled PostgreSQL and Pi-hole HTTP connections cleanly on shutdown
+    await pihole_adapter.close()
     await engine.dispose()
 
 

@@ -2,7 +2,7 @@
 
 **LANShield** is a centralized, network-wide DNS filtering management system built to block identifiable advertising and tracking domains across connected LAN devices (websites/browsers, Smart TVs, mobile apps, and IoT devices) while transparently documenting DNS filtering limitations for OTT streaming platforms.
 
-> **Current Stage:** Stage 2, Step 6 — Pi-hole v6 DNS Filtering Engine configured in Docker Compose alongside the Stage 1 FastAPI, PostgreSQL, and React foundation.
+> **Current Stage:** Stage 2 — Pi-hole v6 DNS Engine connected to FastAPI via `PiholeV6Adapter` (`/api/v1/dns/status`, `/api/v1/dns/toggle`, `/api/v1/dns/gravity/refresh`) and surfaced on the React dashboard.
 
 ---
 

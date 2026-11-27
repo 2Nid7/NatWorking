@@ -1,59 +1,114 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  fetchDnsStatus,
+  refreshGravity,
+  toggleDnsBlocking,
+} from "../api/dnsApi";
 import { fetchHealthStatus } from "../api/healthApi";
+import { DnsControlPanel } from "../components/DnsControlPanel";
 import { StatusCard } from "../components/StatusCard";
+import type { DNSStatusResponse } from "../types/dns";
 import type { HealthResponse } from "../types/health";
 
 /**
- * Initial landing page for LANShield.
+ * Initial LANShield dashboard landing page.
  *
- * Queries the FastAPI `/api/v1/health` endpoint on mount to verify live
- * backend and PostgreSQL connectivity, and outlines planned modules.
+ * Queries `/api/v1/health` and `/api/v1/dns/status` from FastAPI to display
+ * live PostgreSQL and Pi-hole connectivity along with DNS filtering controls.
  */
 export const LandingPage: React.FC = () => {
-  // Store the latest health payload returned by FastAPI
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  // Track loading state while waiting for the API response
+  const [dnsStatus, setDnsStatus] = useState<DNSStatusResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
-  // Capture any connection error if the backend is unreachable
   const [error, setError] = useState<string | null>(null);
+  const [dnsError, setDnsError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<boolean>(false);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    let isMounted = true;
+  const loadDashboard = useCallback(async () => {
+    try {
+      const [healthData, dnsData] = await Promise.allSettled([
+        fetchHealthStatus(),
+        fetchDnsStatus(),
+      ]);
 
-    async function loadHealth() {
-      try {
-        // Call FastAPI health endpoint via typed API service
-        const data = await fetchHealthStatus();
-        if (isMounted) {
-          setHealth(data);
-          setError(null);
-        }
-      } catch (err) {
-        if (isMounted) {
-          setError(err instanceof Error ? err.message : "Backend unreachable");
-        }
-      } finally {
-        if (isMounted) {
-          setLoading(false);
-        }
+      if (healthData.status === "fulfilled") {
+        setHealth(healthData.value);
+        setError(null);
+      } else {
+        setError(
+          healthData.reason instanceof Error
+            ? healthData.reason.message
+            : "Backend unreachable"
+        );
       }
+
+      if (dnsData.status === "fulfilled") {
+        setDnsStatus(dnsData.value);
+        setDnsError(null);
+      } else {
+        setDnsError(
+          dnsData.reason instanceof Error
+            ? dnsData.reason.message
+            : "Pi-hole metrics unavailable"
+        );
+      }
+    } finally {
+      setLoading(false);
     }
-
-    loadHealth();
-
-    // Prevent state updates if the user navigates away before fetch completes
-    return () => {
-      isMounted = false;
-    };
   }, []);
 
-  // Derive visual tone for the database card based on live response
+  useEffect(() => {
+    loadDashboard();
+  }, [loadDashboard]);
+
+  async function handleToggle(enabled: boolean, durationSeconds?: number) {
+    setBusy(true);
+    setActionMessage(null);
+    setDnsError(null);
+    try {
+      const updated = await toggleDnsBlocking({
+        enabled,
+        duration_seconds: durationSeconds ?? null,
+      });
+      setDnsStatus(updated);
+      setActionMessage(
+        enabled
+          ? "DNS filtering enabled."
+          : durationSeconds
+            ? `DNS filtering paused for ${Math.round(durationSeconds / 60)} minutes.`
+            : "DNS filtering disabled."
+      );
+    } catch (err) {
+      setDnsError(err instanceof Error ? err.message : "Failed to toggle DNS filtering");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRefreshGravity() {
+    setBusy(true);
+    setActionMessage(null);
+    setDnsError(null);
+    try {
+      const result = await refreshGravity();
+      setActionMessage(`Gravity sync complete: ${result.message}`);
+      const updated = await fetchDnsStatus();
+      setDnsStatus(updated);
+    } catch (err) {
+      setDnsError(err instanceof Error ? err.message : "Gravity update failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const dbTone = health?.database === "connected" ? "ok" : "warn";
+  const piholeTone = health?.pihole_integration === "connected" ? "ok" : "warn";
 
   return (
     <main className="page-container">
       <header className="hero">
-        <span className="badge">Phase 1 — Foundation</span>
+        <span className="badge">Stage 2 — Pi-hole FastAPI Integration</span>
         <h1>LANShield</h1>
         <p>
           Centralized network-wide DNS filtering management system built with
@@ -63,7 +118,7 @@ export const LandingPage: React.FC = () => {
 
       <section className="section">
         <h2>System Connectivity</h2>
-        {loading && <p className="muted">Checking backend and database status...</p>}
+        {loading && <p className="muted">Checking backend, database, and Pi-hole status...</p>}
         {error && (
           <div className="alert-error" role="alert">
             Backend connection failed: {error}
@@ -74,7 +129,7 @@ export const LandingPage: React.FC = () => {
           <StatusCard
             title="FastAPI Backend"
             value={error ? "Offline" : health ? health.status.toUpperCase() : "Checking..."}
-            tone={error ? "warn" : health ? "ok" : "neutral"}
+            tone={error ? "warn" : health?.status === "ok" ? "ok" : "neutral"}
             subtitle={health ? `Env: ${health.environment}` : undefined}
           />
           <StatusCard
@@ -84,19 +139,28 @@ export const LandingPage: React.FC = () => {
             subtitle="Verified via SELECT 1"
           />
           <StatusCard
-            title="Pi-hole Integration"
-            value={health ? health.pihole_integration : "Prepared"}
-            tone="neutral"
-            subtitle="Scheduled for Phase 3"
+            title="Pi-hole DNS Engine"
+            value={health ? health.pihole_integration : error ? "Unknown" : "Checking..."}
+            tone={health ? piholeTone : "neutral"}
+            subtitle="Verified via Pi-hole v6 REST API"
           />
         </div>
       </section>
 
+      <DnsControlPanel
+        dnsStatus={dnsStatus}
+        busy={busy}
+        actionMessage={actionMessage}
+        error={dnsError}
+        onToggle={handleToggle}
+        onRefreshGravity={handleRefreshGravity}
+      />
+
       <section className="section">
-        <h2>Planned Architecture Modules</h2>
+        <h2>Upcoming Architecture Modules</h2>
         <ul className="module-list">
           <li>User Authentication &amp; Protected Admin Endpoints</li>
-          <li>DNS Filtering &amp; Blocklist / Allowlist Management</li>
+          <li>Blocklist &amp; Allowlist Management</li>
           <li>LAN Device Discovery (IPv4 &amp; IPv6) &amp; Device Policies</li>
           <li>DNS Activity Monitoring &amp; Dashboard Analytics</li>
           <li>OTT Compatibility Research (YouTube, Prime Video, JioHotstar, Smart TVs)</li>

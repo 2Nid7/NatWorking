@@ -1,6 +1,7 @@
-# Pi-hole Integration Directory (Prepared)
+# Pi-hole Integration Package
 
-This directory is reserved for the **Pi-hole v6 REST API Adapter** (`PiholeV6Adapter`) described in `docs/architecture.md` and `docs/api-design.md`.
+Implements the **Pi-hole v6 REST API Adapter** (`PiholeV6Adapter`) behind the `DNSProvider` contract defined in `base.py`:
 
-- **Current Phase (Phase 1):** Directory and abstract interface boundary prepared only. **No DNS filtering logic is implemented yet.**
-- **Upcoming Phase (Phase 3):** Will implement `httpx`-based session authentication, blocking toggle, Gravity updates, and query/device retrieval through `DNSProvider`.
+- `base.py`: Abstract `DNSProvider` interface + normalized dataclasses (`DNSBlockingState`, `DNSSummaryStats`).
+- `client.py`: `PiholeV6Adapter` using `httpx.AsyncClient` with `asyncio.Lock`-protected session caching (`X-FTL-SID`, `X-FTL-CSRF`) and automatic `401` refresh.
+- `exceptions.py`: Clean `PiholeError`, `PiholeAuthError`, and `PiholeConnectionError` exception hierarchy.
