@@ -1,0 +1,25 @@
+# Environment files (contain secrets, never commit)
+.env
+.env.local
+.env.*.local
+
+# Python / FastAPI
+backend/.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / React / Vite
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.log

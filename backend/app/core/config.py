@@ -1,0 +1,66 @@
+"""
+Application configuration module.
+
+Uses `pydantic-settings` to read environment variables from `.env` safely,
+validate their types, and provide typed settings across the FastAPI backend.
+"""
+
+from pathlib import Path
+from typing import List
+from pydantic import computed_field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Resolve the project root directory (three levels up from backend/app/core/config.py)
+ROOT_DIR = Path(__file__).resolve().parents[3]
+
+
+class Settings(BaseSettings):
+    """Strongly typed application settings loaded from environment variables."""
+
+    # General application metadata and server settings
+    APP_NAME: str = "LANShield"
+    APP_ENV: str = "development"
+    APP_HOST: str = "127.0.0.1"
+    APP_PORT: int = 8000
+
+    # Allowed frontend origins for Cross-Origin Resource Sharing (CORS)
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    # PostgreSQL connection settings (credentials must come from .env)
+    POSTGRES_USER: str = "lanshield"
+    POSTGRES_PASSWORD: str = ""
+    POSTGRES_DB: str = "lanshield_db"
+    POSTGRES_HOST: str = "127.0.0.1"
+    POSTGRES_PORT: int = 5432
+
+    # Prepared Pi-hole integration settings (used starting in Phase 3)
+    PIHOLE_BASE_URL: str = "http://127.0.0.1:8080"
+    PIHOLE_API_PASSWORD: str = ""
+
+    # Tell Pydantic where to locate the .env file and ignore unrelated frontend vars
+    model_config = SettingsConfigDict(
+        env_file=str(ROOT_DIR / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    @computed_field
+    @property
+    def cors_origins_list(self) -> List[str]:
+        """Split comma-separated CORS_ORIGINS into a clean list of URLs."""
+        # Strip surrounding whitespace and skip empty items
+        return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+    @computed_field
+    @property
+    def database_url(self) -> str:
+        """Build the asynchronous SQLAlchemy PostgreSQL connection URL."""
+        # Use the asyncpg driver for non-blocking database I/O with FastAPI
+        return (
+            f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+            f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        )
+
+
+# Instantiate a single shared settings object for the application
+settings = Settings()

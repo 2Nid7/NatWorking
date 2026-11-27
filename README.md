@@ -1,0 +1,122 @@
+# LANShield
+
+**LANShield** is a centralized, network-wide DNS filtering management system built to block identifiable advertising and tracking domains across connected LAN devices (websites/browsers, Smart TVs, mobile apps, and IoT devices) while transparently documenting DNS filtering limitations for OTT streaming platforms.
+
+> **Current Stage:** Phase 1 — Modular project foundation, FastAPI health service, PostgreSQL Docker Compose preparation, React + TypeScript landing dashboard, and automated tests.
+
+---
+
+## Project Structure
+
+```text
+NatWorking/
+├── backend/
+│   ├── app/
+│   │   ├── api/v1/              # Versioned FastAPI routers (`/api/v1/health`)
+│   │   ├── core/                # Pydantic settings & `.env` configuration loader
+│   │   ├── db/                  # Async SQLAlchemy engine, session factory, DB health check
+│   │   ├── integrations/pihole/ # Prepared Pi-hole adapter boundary (active in Phase 3)
+│   │   ├── schemas/             # Pydantic request/response contracts
+│   │   └── main.py              # FastAPI ASGI application entry point
+│   ├── tests/                   # Pytest automated test suite
+│   ├── pytest.ini
+│   └── requirements.txt
+├── frontend/
+│   ├── src/
+│   │   ├── api/                 # Typed `fetch` API client & endpoint helpers
+│   │   ├── components/          # Reusable UI components (`StatusCard`)
+│   │   ├── pages/               # Route views (`LandingPage`)
+│   │   ├── types/               # TypeScript interfaces matching backend schemas
+│   │   ├── __tests__/           # Vitest + React Testing Library tests
+│   │   ├── App.tsx              # React Router setup
+│   │   └── main.tsx             # Application mount point
+│   ├── package.json
+│   ├── tsconfig.json
+│   └── vite.config.ts
+├── docs/                        # Architecture, DB, API, Security & Roadmap docs
+├── scripts/                     # Cross-platform dev & test runner scripts
+├── docker-compose.yml           # PostgreSQL 16 service definition
+├── .env.example                 # Safe environment variable template
+└── GEMINI.md                    # Permanent engineering & learning guidelines
+```
+
+---
+
+## Architecture Documentation
+
+- [System Architecture](docs/architecture.md)
+- [Requirements & DNS Limitations](docs/requirements.md)
+- [Technology Stack](docs/technology-stack.md)
+- [Database Design](docs/database-design.md)
+- [API Design](docs/api-design.md)
+- [Security Plan](docs/security-plan.md)
+- [Development Roadmap](docs/development-roadmap.md)
+
+---
+
+## Installation Instructions
+
+### Prerequisites
+- **Python 3.10+**
+- **Node.js 20+** and **npm**
+- **Docker & Docker Compose** (for running PostgreSQL in a container)
+
+### 1. Configure Environment Variables
+Copy `.env.example` to `.env` and update the placeholder passwords before running services:
+
+```bash
+cp .env.example .env
+```
+
+*(Never commit `.env` to GitHub.)*
+
+### 2. Start PostgreSQL via Docker Compose
+```bash
+docker compose up -d postgres
+```
+
+Verify the container is healthy:
+```bash
+docker compose ps
+```
+
+### 3. Set Up the Backend Virtual Environment
+**Windows (PowerShell):**
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+**Linux / macOS:**
+```bash
+cd backend
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+```
+
+### 4. Install Frontend Dependencies
+```bash
+cd frontend
+npm install
+```
+
+---
+
+## Development Instructions
+
+### Start the Backend API (`http://127.0.0.1:8000`)
+- **Windows:** `.\scripts\dev-backend.ps1`
+- **Linux/macOS:** `./scripts/dev-backend.sh`
+- Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`
+- Health check endpoint: `GET http://127.0.0.1:8000/api/v1/health`
+
+### Start the Frontend Dashboard (`http://localhost:5173`)
+- **Windows:** `.\scripts\dev-frontend.ps1`
+- **Linux/macOS:** `./scripts/dev-frontend.sh`
+
+Vite proxies `/api/*` requests automatically to `http://127.0.0.1:8000`.
+
+### Run Automated Tests
+- **Windows:** `.\scripts\run-tests.ps1`
+- **Linux/macOS:** `./scripts/run-tests.sh`

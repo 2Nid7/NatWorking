@@ -1,0 +1,39 @@
+# ==============================================================================
+# LANShield — Docker Compose Configuration (Phase 1: PostgreSQL Foundation)
+# ==============================================================================
+# This Compose file provisions the PostgreSQL 16 database for local development.
+# Additional services (Pi-hole, FastAPI Backend, React/Nginx) will be enabled
+# incrementally in later phases as documented in docs/development-roadmap.md.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lanshield-postgres
+    restart: unless-stopped
+    # Load database credentials safely from the local .env file
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lanshield}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lanshield_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-lanshield_db}
+    # Bind PostgreSQL strictly to localhost on the host machine for development
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - lanshield_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lanshield} -d ${POSTGRES_DB:-lanshield_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - lanshield_internal
+
+volumes:
+  # Persistent named volume so database data survives container restarts
+  lanshield_pgdata:
+
+networks:
+  lanshield_internal:
+    driver: bridge

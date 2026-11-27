@@ -1,0 +1,114 @@
+:root {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color: #e2e8f0;
+  background-color: #0f172a;
+  line-height: 1.5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+.page-container {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 2.5rem 1.5rem;
+}
+
+.hero h1 {
+  margin: 0.5rem 0 0.25rem;
+  font-size: 2.25rem;
+  color: #f8fafc;
+}
+
+.hero p {
+  margin: 0;
+  color: #94a3b8;
+  max-width: 65ch;
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.2rem 0.65rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  border-radius: 9999px;
+  background-color: #1e293b;
+  color: #38bdf8;
+  border: 1px solid #334155;
+}
+
+.section {
+  margin-top: 2rem;
+}
+
+.section h2 {
+  font-size: 1.15rem;
+  color: #f1f5f9;
+  margin-bottom: 1rem;
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+}
+
+.status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 1rem 1.25rem;
+  border-radius: 0.75rem;
+  background-color: #1e293b;
+  border: 1px solid #334155;
+}
+
+.status-card--ok {
+  border-color: #10b981;
+}
+
+.status-card--warn {
+  border-color: #f59e0b;
+}
+
+.status-card__title {
+  font-size: 0.85rem;
+  color: #94a3b8;
+}
+
+.status-card__value {
+  font-size: 1.15rem;
+  color: #f8fafc;
+}
+
+.status-card__subtitle {
+  font-size: 0.78rem;
+  color: #64748b;
+}
+
+.module-list {
+  padding-left: 1.25rem;
+  color: #cbd5e1;
+}
+
+.module-list li {
+  margin-bottom: 0.4rem;
+}
+
+.muted {
+  color: #94a3b8;
+}
+
+.alert-error {
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  border-radius: 0.5rem;
+  background-color: #450a0a;
+  border: 1px solid #ef4444;
+  color: #fecaca;
+}
