@@ -2,7 +2,7 @@
 
 **LANShield** is a centralized, network-wide DNS filtering management system built to block identifiable advertising and tracking domains across connected LAN devices (websites/browsers, Smart TVs, mobile apps, and IoT devices) while transparently documenting DNS filtering limitations for OTT streaming platforms.
 
-> **Current Stage:** Phase 1 — Modular project foundation, FastAPI health service, PostgreSQL Docker Compose preparation, React + TypeScript landing dashboard, and automated tests.
+> **Current Stage:** Stage 2, Step 6 — Pi-hole v6 DNS Filtering Engine configured in Docker Compose alongside the Stage 1 FastAPI, PostgreSQL, and React foundation.
 
 ---
 
@@ -51,6 +51,10 @@ NatWorking/
 - [API Design](docs/api-design.md)
 - [Security Plan](docs/security-plan.md)
 - [Development Roadmap](docs/development-roadmap.md)
+- [Pi-hole Setup Guide](docs/dns/pihole-setup.md)
+- [DNS Architecture](docs/dns/dns-architecture.md)
+- [DNS Configuration Reference](docs/dns/dns-configuration.md)
+- [DNS Troubleshooting](docs/dns/troubleshooting.md)
 
 ---
 
@@ -70,15 +74,17 @@ cp .env.example .env
 
 *(Never commit `.env` to GitHub.)*
 
-### 2. Start PostgreSQL via Docker Compose
+### 2. Start PostgreSQL and Pi-hole via Docker Compose
 ```bash
-docker compose up -d postgres
+docker compose up -d postgres pihole
 ```
 
-Verify the container is healthy:
+Verify the containers are healthy:
 ```bash
 docker compose ps
 ```
+
+See [Pi-hole Setup Guide](docs/dns/pihole-setup.md) for DNS verification commands and Admin UI access (`http://127.0.0.1:8080/admin`).
 
 ### 3. Set Up the Backend Virtual Environment
 **Windows (PowerShell):**

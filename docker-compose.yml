@@ -1,9 +1,13 @@
 # ==============================================================================
-# LANShield — Docker Compose Configuration (Phase 1: PostgreSQL Foundation)
+# LANShield — Docker Compose Configuration
 # ==============================================================================
-# This Compose file provisions the PostgreSQL 16 database for local development.
-# Additional services (Pi-hole, FastAPI Backend, React/Nginx) will be enabled
-# incrementally in later phases as documented in docs/development-roadmap.md.
+# Stage 1: PostgreSQL 16 database (lanshield-postgres)
+# Stage 2 (Step 6): Pi-hole v6 DNS Filtering Engine (lanshield-pihole)
+#
+# Security Notice:
+#   - Ports bind to `${LAN_BIND_IP:-127.0.0.1}` by default so neither DNS (53)
+#     nor the Pi-hole Admin UI is accidentally exposed to the public internet.
+#   - Credentials are injected strictly from `.env` (never hardcoded).
 
 services:
   postgres:
@@ -30,9 +34,51 @@ services:
     networks:
       - lanshield_internal
 
+  pihole:
+    # Official Pi-hole v6 container image (Core + Web UI + FTL DNS engine)
+    image: pihole/pihole:latest
+    container_name: lanshield-pihole
+    hostname: lanshield-pihole
+    restart: unless-stopped
+    # Load environment configuration from .env without hardcoding secrets here
+    env_file:
+      - .env
+    environment:
+      # Container timezone used for query log timestamps and scheduled tasks
+      TZ: ${TZ:-UTC}
+      # Pi-hole v6 Web Admin & REST API password (read from .env)
+      FTLCONF_webserver_api_password: ${PIHOLE_API_PASSWORD}
+      # Upstream DNS resolvers for allowed queries (semicolon-separated in v6)
+      FTLCONF_dns_upstreams: ${PIHOLE_UPSTREAM_DNS:-9.9.9.9;1.1.1.1}
+      # Listen across container interfaces while host port bindings enforce LAN/localhost scope
+      FTLCONF_dns_listeningMode: ${PIHOLE_LISTENING_MODE:-ALL}
+    ports:
+      # DNS traffic (TCP + UDP port 53) bound safely to LAN_BIND_IP (defaults to localhost)
+      - "${LAN_BIND_IP:-127.0.0.1}:53:53/tcp"
+      - "${LAN_BIND_IP:-127.0.0.1}:53:53/udp"
+      # Pi-hole v6 embedded Web Admin & REST API port mapped to host PIHOLE_WEB_PORT (default 8080)
+      - "${LAN_BIND_IP:-127.0.0.1}:${PIHOLE_WEB_PORT:-8080}:80/tcp"
+    volumes:
+      # Persistent volume for Pi-hole config (pihole.toml), Gravity blocklists, and FTL database
+      - lanshield_pihole_config:/etc/pihole
+      # Persistent volume for optional custom dnsmasq routing rules
+      - lanshield_pihole_dnsmasq:/etc/dnsmasq.d
+    healthcheck:
+      # Verify the embedded FTL DNS engine actively answers internal `pi.hole` queries
+      test: ["CMD", "dig", "+short", "+norecurse", "+retry=0", "@127.0.0.1", "pi.hole"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - lanshield_internal
+
 volumes:
-  # Persistent named volume so database data survives container restarts
+  # Persistent named volume so PostgreSQL data survives container restarts
   lanshield_pgdata:
+  # Persistent named volumes so Pi-hole configuration and blocklists survive restarts
+  lanshield_pihole_config:
+  lanshield_pihole_dnsmasq:
 
 networks:
   lanshield_internal:
