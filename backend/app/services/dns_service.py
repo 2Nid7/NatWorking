@@ -6,18 +6,34 @@ response schemas, keeping HTTP routes concise and focused on request handling.
 """
 
 import asyncio
-from typing import Optional
+from typing import Literal, Optional
 
 from app.integrations.pihole.base import DNSProvider
-from app.schemas.dns import DNSStatusResponse, GravityRefreshResponse
+from app.schemas.dns import (
+    DNSHealthResponse,
+    DNSQueryEntryResponse,
+    DNSQueryListResponse,
+    DNSStatsResponse,
+    DNSStatusResponse,
+    DomainRuleListResponse,
+    DomainRuleResponse,
+    GravityRefreshResponse,
+)
 
 
 class DNSService:
-    """Orchestrates DNS filtering status, toggles, and Gravity updates."""
+    """Orchestrates DNS filtering status, stats, queries, toggles, and rules."""
 
     def __init__(self, provider: DNSProvider) -> None:
         """Inject the active DNS engine adapter (e.g., `PiholeV6Adapter`)."""
         self._provider = provider
+
+    async def get_health(self) -> DNSHealthResponse:
+        """Check whether the DNS engine API is reachable and authenticated."""
+        reachable = await self._provider.is_reachable()
+        return DNSHealthResponse(
+            status="connected" if reachable else "unreachable",
+        )
 
     async def get_status(self) -> DNSStatusResponse:
         """Fetch blocking state and summary metrics concurrently from the DNS engine."""
@@ -36,6 +52,60 @@ class DNSService:
             percent_blocked=summary.percent_blocked,
             domains_being_blocked=summary.domains_being_blocked,
             active_clients=summary.active_clients,
+        )
+
+    async def get_stats(self) -> DNSStatsResponse:
+        """Retrieve detailed DNS statistics alongside current blocking state."""
+        blocking, summary = await asyncio.gather(
+            self._provider.get_blocking_status(),
+            self._provider.get_summary_stats(),
+        )
+
+        return DNSStatsResponse(
+            total_queries=summary.total_queries,
+            blocked_queries=summary.blocked_queries,
+            allowed_queries=summary.allowed_queries,
+            forwarded_queries=summary.forwarded_queries,
+            cached_queries=summary.cached_queries,
+            percent_blocked=summary.percent_blocked,
+            unique_domains=summary.unique_domains,
+            domains_being_blocked=summary.domains_being_blocked,
+            active_clients=summary.active_clients,
+            blocking_enabled=blocking.enabled,
+        )
+
+    async def get_recent_queries(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        domain: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> DNSQueryListResponse:
+        """Retrieve paginated recent DNS queries with optional domain/status filter."""
+        page = await self._provider.get_recent_queries(
+            limit=limit,
+            offset=offset,
+            domain=domain,
+            status=status,
+        )
+        return DNSQueryListResponse(
+            queries=[
+                DNSQueryEntryResponse(
+                    query_id=item.query_id,
+                    timestamp=item.timestamp,
+                    domain=item.domain,
+                    query_type=item.query_type,
+                    status=item.status,
+                    client_ip=item.client_ip,
+                    client_name=item.client_name,
+                    reply_type=item.reply_type,
+                )
+                for item in page.queries
+            ],
+            total_records=page.total_records,
+            filtered_records=page.filtered_records,
+            limit=limit,
+            offset=offset,
         )
 
     async def set_blocking(
@@ -59,6 +129,52 @@ class DNSService:
             percent_blocked=summary.percent_blocked,
             domains_being_blocked=summary.domains_being_blocked,
             active_clients=summary.active_clients,
+        )
+
+    async def list_domain_rules(
+        self, rule_type: Literal["allow", "deny"]
+    ) -> DomainRuleListResponse:
+        """Return all exact allow or deny rules registered in Pi-hole."""
+        rules = await self._provider.list_domain_rules(rule_type=rule_type)
+        return DomainRuleListResponse(
+            rules=[
+                DomainRuleResponse(
+                    domain=r.domain,
+                    rule_type=r.rule_type,
+                    kind=r.kind,
+                    comment=r.comment,
+                    enabled=r.enabled,
+                )
+                for r in rules
+            ]
+        )
+
+    async def add_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        comment: Optional[str] = None,
+    ) -> DomainRuleResponse:
+        """Add an exact allow or deny domain rule via the DNS engine."""
+        rule = await self._provider.add_domain_rule(
+            domain=domain,
+            rule_type=rule_type,
+            comment=comment,
+        )
+        return DomainRuleResponse(
+            domain=rule.domain,
+            rule_type=rule.rule_type,
+            kind=rule.kind,
+            comment=rule.comment,
+            enabled=rule.enabled,
+        )
+
+    async def remove_domain_rule(
+        self, domain: str, rule_type: Literal["allow", "deny"]
+    ) -> bool:
+        """Remove an exact allow or deny domain rule. Returns False if absent."""
+        return await self._provider.remove_domain_rule(
+            domain=domain, rule_type=rule_type
         )
 
     async def refresh_gravity(self) -> GravityRefreshResponse:

@@ -3,7 +3,7 @@ Automated API tests for `/api/v1/dns/*` endpoints (including JWT protection).
 """
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Dict, List, Literal, Optional
 from unittest.mock import AsyncMock, patch
 import uuid
 import httpx
@@ -13,7 +13,10 @@ from app.api.v1.dns import get_dns_provider
 from app.db.session import get_db_session
 from app.integrations.pihole.base import (
     DNSBlockingState,
+    DNSDomainRule,
     DNSProvider,
+    DNSQueryPage,
+    DNSQueryRecord,
     DNSSummaryStats,
 )
 from app.integrations.pihole.exceptions import PiholeConnectionError
@@ -28,6 +31,7 @@ class FakeDNSProvider(DNSProvider):
         self.enabled = True
         self.timer_seconds: Optional[int] = None
         self.fail_connection = fail_connection
+        self.rules: Dict[str, DNSDomainRule] = {}
 
     async def is_reachable(self) -> bool:
         return not self.fail_connection
@@ -52,15 +56,75 @@ class FakeDNSProvider(DNSProvider):
         return DNSSummaryStats(
             total_queries=250,
             blocked_queries=50,
+            allowed_queries=200,
+            forwarded_queries=120,
+            cached_queries=80,
             percent_blocked=20.0,
+            unique_domains=35,
             domains_being_blocked=81677,
             active_clients=5,
         )
+
+    async def get_recent_queries(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        domain: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> DNSQueryPage:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        row = DNSQueryRecord(
+            query_id=1,
+            timestamp=datetime.now(timezone.utc),
+            domain=domain or "example.com",
+            query_type="A",
+            status=status or "FORWARDED",
+            client_ip="127.0.0.1",
+            client_name="localhost",
+            reply_type="IP",
+        )
+        return DNSQueryPage(queries=[row], total_records=1, filtered_records=1)
+
+    async def list_domain_rules(
+        self, rule_type: Literal["allow", "deny"]
+    ) -> List[DNSDomainRule]:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        return [r for r in self.rules.values() if r.rule_type == rule_type]
+
+    async def add_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        comment: Optional[str] = None,
+    ) -> DNSDomainRule:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        rule = DNSDomainRule(
+            domain=domain,
+            rule_type=rule_type,
+            kind="exact",
+            comment=comment,
+            enabled=True,
+        )
+        self.rules[f"{rule_type}:{domain}"] = rule
+        return rule
+
+    async def remove_domain_rule(
+        self, domain: str, rule_type: Literal["allow", "deny"]
+    ) -> bool:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        return self.rules.pop(f"{rule_type}:{domain}", None) is not None
 
     async def trigger_gravity_update(self) -> str:
         if self.fail_connection:
             raise PiholeConnectionError("Simulated offline Pi-hole")
         return "Gravity update finished: 81677 domains."
+
+    async def terminate_session(self) -> None:
+        return None
 
     async def close(self) -> None:
         return None
@@ -81,17 +145,23 @@ async def test_dns_endpoints_require_authentication() -> None:
     """Verify unauthenticated requests to /api/v1/dns/* are rejected with 401."""
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        status_res = await client.get("/api/v1/dns/status")
-        toggle_res = await client.post("/api/v1/dns/toggle", json={"enabled": False})
-        gravity_res = await client.post("/api/v1/dns/gravity/refresh")
+        for method, path in [
+            ("GET", "/api/v1/dns/health"),
+            ("GET", "/api/v1/dns/status"),
+            ("GET", "/api/v1/dns/stats"),
+            ("GET", "/api/v1/dns/queries"),
+            ("POST", "/api/v1/dns/enable"),
+            ("POST", "/api/v1/dns/disable"),
+            ("POST", "/api/v1/dns/toggle"),
+            ("POST", "/api/v1/dns/domains/block"),
+            ("DELETE", "/api/v1/dns/domains/block/example.com"),
+        ]:
+            res = await client.request(method, path)
+            assert res.status_code == 401
 
-    assert status_res.status_code == 401
-    assert toggle_res.status_code == 401
-    assert gravity_res.status_code == 401
 
-
-async def test_dns_status_toggle_and_gravity_endpoints() -> None:
-    """Verify authenticated GET /status, POST /toggle, and POST /gravity/refresh."""
+async def test_dns_health_stats_queries_and_enable_disable_endpoints() -> None:
+    """Verify health, stats, queries, enable, disable, toggle, and gravity endpoints."""
     fake_provider = FakeDNSProvider()
     mock_session = AsyncMock()
 
@@ -108,23 +178,27 @@ async def test_dns_status_toggle_and_gravity_endpoints() -> None:
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://test"
             ) as client:
-                status_res = await client.get("/api/v1/dns/status")
-                assert status_res.status_code == 200
-                assert status_res.json()["enabled"] is True
-                assert status_res.json()["domains_being_blocked"] == 81677
+                health_res = await client.get("/api/v1/dns/health")
+                assert health_res.status_code == 200
+                assert health_res.json() == {"status": "connected", "engine": "pihole_v6"}
 
-                pause_res = await client.post(
-                    "/api/v1/dns/toggle",
-                    json={"enabled": False, "duration_seconds": 300},
-                )
-                assert pause_res.status_code == 200
-                assert pause_res.json()["enabled"] is False
-                assert pause_res.json()["timer_seconds"] == 300
+                stats_res = await client.get("/api/v1/dns/stats")
+                assert stats_res.status_code == 200
+                assert stats_res.json()["allowed_queries"] == 200
+                assert stats_res.json()["blocked_queries"] == 50
 
-                enable_res = await client.post(
-                    "/api/v1/dns/toggle",
-                    json={"enabled": True},
+                queries_res = await client.get("/api/v1/dns/queries?limit=10&offset=0")
+                assert queries_res.status_code == 200
+                assert queries_res.json()["queries"][0]["domain"] == "example.com"
+
+                disable_res = await client.post(
+                    "/api/v1/dns/disable", json={"duration_seconds": 120}
                 )
+                assert disable_res.status_code == 200
+                assert disable_res.json()["enabled"] is False
+                assert disable_res.json()["timer_seconds"] == 120
+
+                enable_res = await client.post("/api/v1/dns/enable")
                 assert enable_res.status_code == 200
                 assert enable_res.json()["enabled"] is True
                 assert enable_res.json()["timer_seconds"] is None
@@ -132,6 +206,66 @@ async def test_dns_status_toggle_and_gravity_endpoints() -> None:
                 gravity_res = await client.post("/api/v1/dns/gravity/refresh")
                 assert gravity_res.status_code == 200
                 assert gravity_res.json()["status"] == "ok"
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_domain_block_and_allow_endpoints() -> None:
+    """Verify domain block/allow add, list, remove, 404, and 422 validation."""
+    fake_provider = FakeDNSProvider()
+    mock_session = AsyncMock()
+
+    async def override_db():
+        yield mock_session
+
+    app.dependency_overrides[get_dns_provider] = lambda: fake_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+    app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        with patch("app.api.v1.dns.record_audit_log", new=AsyncMock()):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                bad_res = await client.post(
+                    "/api/v1/dns/domains/block",
+                    json={"domain": "not a valid domain!"},
+                )
+                assert bad_res.status_code == 422
+
+                add_block = await client.post(
+                    "/api/v1/dns/domains/block",
+                    json={"domain": "AdTest.Example.Test", "comment": "block test"},
+                )
+                assert add_block.status_code == 201
+                assert add_block.json()["domain"] == "adtest.example.test"
+
+                list_block = await client.get("/api/v1/dns/domains/block")
+                assert list_block.status_code == 200
+                assert len(list_block.json()["rules"]) == 1
+
+                del_block = await client.delete(
+                    "/api/v1/dns/domains/block/adtest.example.test"
+                )
+                assert del_block.status_code == 204
+
+                del_missing = await client.delete(
+                    "/api/v1/dns/domains/block/adtest.example.test"
+                )
+                assert del_missing.status_code == 404
+
+                add_allow = await client.post(
+                    "/api/v1/dns/domains/allow",
+                    json={"domain": "safe.example.test"},
+                )
+                assert add_allow.status_code == 201
+                assert add_allow.json()["rule_type"] == "allow"
+
+                del_allow = await client.delete(
+                    "/api/v1/dns/domains/allow/safe.example.test"
+                )
+                assert del_allow.status_code == 204
     finally:
         app.dependency_overrides.clear()
 
@@ -145,6 +279,9 @@ async def test_dns_status_returns_503_when_pihole_unreachable() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             res = await client.get("/api/v1/dns/status")
+            health_res = await client.get("/api/v1/dns/health")
         assert res.status_code == 503
+        assert health_res.status_code == 200
+        assert health_res.json()["status"] == "unreachable"
     finally:
         app.dependency_overrides.clear()

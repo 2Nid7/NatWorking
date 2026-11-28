@@ -2,11 +2,13 @@
 DNS Filtering Management API endpoints (`/api/v1/dns/*`).
 
 Protected by administrator JWT authentication (`require_admin`). Exposes safe
-REST endpoints for the React dashboard to inspect live DNS status, enable/pause
-filtering, and trigger Pi-hole Gravity updates while recording audit logs.
+REST endpoints to inspect Pi-hole health, live statistics, recent DNS queries,
+enable/disable/pause filtering, trigger Gravity updates, and manage exact
+block/allow domain rules while recording PostgreSQL audit logs.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Optional
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
@@ -21,13 +23,20 @@ from app.integrations.pihole.exceptions import (
 from app.models.user import User
 from app.repositories.audit_repo import record_audit_log
 from app.schemas.dns import (
+    DNSDisableRequest,
+    DNSHealthResponse,
+    DNSQueryListResponse,
+    DNSStatsResponse,
     DNSStatusResponse,
     DNSToggleRequest,
+    DomainRuleListResponse,
+    DomainRuleRequest,
+    DomainRuleResponse,
     GravityRefreshResponse,
+    validate_domain_value,
 )
 from app.services.dns_service import DNSService
 
-# Protect all DNS endpoints with administrator JWT verification
 router = APIRouter(prefix="/dns", tags=["DNS Filtering"])
 
 
@@ -59,10 +68,34 @@ def _map_pihole_error(exc: PiholeError) -> HTTPException:
     )
 
 
+def _validate_path_domain(domain: str) -> str:
+    """Validate domain names passed inside DELETE path parameters."""
+    try:
+        return validate_domain_value(domain)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/health",
+    response_model=DNSHealthResponse,
+    summary="Check Pi-hole DNS engine API health",
+)
+async def get_dns_health(
+    _admin: User = Depends(require_admin),
+    service: DNSService = Depends(get_dns_service),
+) -> DNSHealthResponse:
+    """Verify whether FastAPI can reach and authenticate with Pi-hole."""
+    return await service.get_health()
+
+
 @router.get(
     "/status",
     response_model=DNSStatusResponse,
-    summary="Get live DNS filtering status and metrics",
+    summary="Get live DNS filtering status and summary",
 )
 async def get_dns_status(
     _admin: User = Depends(require_admin),
@@ -73,6 +106,103 @@ async def get_dns_status(
         return await service.get_status()
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
+
+
+@router.get(
+    "/stats",
+    response_model=DNSStatsResponse,
+    summary="Get detailed DNS query statistics",
+)
+async def get_dns_stats(
+    _admin: User = Depends(require_admin),
+    service: DNSService = Depends(get_dns_service),
+) -> DNSStatsResponse:
+    """Retrieve detailed query counts (total, blocked, allowed, forwarded, cached)."""
+    try:
+        return await service.get_stats()
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+
+@router.get(
+    "/queries",
+    response_model=DNSQueryListResponse,
+    summary="List recent DNS queries from Pi-hole",
+)
+async def list_dns_queries(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    domain: Optional[str] = Query(default=None, max_length=253),
+    query_status: Optional[str] = Query(default=None, alias="status", max_length=40),
+    _admin: User = Depends(require_admin),
+    service: DNSService = Depends(get_dns_service),
+) -> DNSQueryListResponse:
+    """Retrieve paginated recent DNS queries with optional domain/status filters."""
+    try:
+        return await service.get_recent_queries(
+            limit=limit,
+            offset=offset,
+            domain=domain,
+            status=query_status,
+        )
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+
+@router.post(
+    "/enable",
+    response_model=DNSStatusResponse,
+    summary="Enable network-wide DNS filtering",
+)
+async def enable_dns_blocking(
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> DNSStatusResponse:
+    """Enable DNS blocking in Pi-hole and record an audit log entry."""
+    try:
+        result = await service.set_blocking(enabled=True)
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+    await record_audit_log(
+        session=session,
+        action="dns.enable",
+        target_type="dns_engine",
+        user_id=admin_user.id,
+        target_id="pihole",
+        details={"enabled": True},
+    )
+    return result
+
+
+@router.post(
+    "/disable",
+    response_model=DNSStatusResponse,
+    summary="Disable or temporarily pause DNS filtering",
+)
+async def disable_dns_blocking(
+    payload: Optional[DNSDisableRequest] = Body(default=None),
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> DNSStatusResponse:
+    """Disable DNS blocking indefinitely or for `duration_seconds`."""
+    duration = payload.duration_seconds if payload else None
+    try:
+        result = await service.set_blocking(enabled=False, duration_seconds=duration)
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+    await record_audit_log(
+        session=session,
+        action="dns.disable",
+        target_type="dns_engine",
+        user_id=admin_user.id,
+        target_id="pihole",
+        details={"enabled": False, "duration_seconds": duration},
+    )
+    return result
 
 
 @router.post(
@@ -95,7 +225,6 @@ async def toggle_dns_blocking(
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
 
-    # Record who changed network-wide DNS filtering in PostgreSQL audit_logs
     await record_audit_log(
         session=session,
         action="dns.toggle",
@@ -135,3 +264,171 @@ async def refresh_gravity(
         details={"message": result.message},
     )
     return result
+
+
+@router.get(
+    "/domains/block",
+    response_model=DomainRuleListResponse,
+    summary="List custom exact blocked domains",
+)
+async def list_blocked_domains(
+    _admin: User = Depends(require_admin),
+    service: DNSService = Depends(get_dns_service),
+) -> DomainRuleListResponse:
+    """Return exact deny rules currently configured in Pi-hole."""
+    try:
+        return await service.list_domain_rules(rule_type="deny")
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+
+@router.post(
+    "/domains/block",
+    response_model=DomainRuleResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add an exact domain to the Pi-hole blocklist",
+)
+async def block_domain(
+    payload: DomainRuleRequest,
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> DomainRuleResponse:
+    """Create an exact deny rule in Pi-hole and record an audit log entry."""
+    try:
+        rule = await service.add_domain_rule(
+            domain=payload.domain,
+            rule_type="deny",
+            comment=payload.comment,
+        )
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+    await record_audit_log(
+        session=session,
+        action="dns.domain_block",
+        target_type="domain_rule",
+        user_id=admin_user.id,
+        target_id=rule.domain,
+        details={"rule_type": "deny", "comment": payload.comment},
+    )
+    return rule
+
+
+@router.delete(
+    "/domains/block/{domain}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove an exact domain from the Pi-hole blocklist",
+)
+async def unblock_domain(
+    domain: str,
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> Response:
+    """Delete an exact deny rule from Pi-hole; returns 404 if rule does not exist."""
+    clean_domain = _validate_path_domain(domain)
+    try:
+        removed = await service.remove_domain_rule(domain=clean_domain, rule_type="deny")
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+    if not removed:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Blocked domain rule '{clean_domain}' not found.",
+        )
+
+    await record_audit_log(
+        session=session,
+        action="dns.domain_unblock",
+        target_type="domain_rule",
+        user_id=admin_user.id,
+        target_id=clean_domain,
+        details={"rule_type": "deny"},
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/domains/allow",
+    response_model=DomainRuleListResponse,
+    summary="List custom exact allowed domains",
+)
+async def list_allowed_domains(
+    _admin: User = Depends(require_admin),
+    service: DNSService = Depends(get_dns_service),
+) -> DomainRuleListResponse:
+    """Return exact allowlist rules currently configured in Pi-hole."""
+    try:
+        return await service.list_domain_rules(rule_type="allow")
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+
+@router.post(
+    "/domains/allow",
+    response_model=DomainRuleResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add an exact domain to the Pi-hole allowlist",
+)
+async def allow_domain(
+    payload: DomainRuleRequest,
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> DomainRuleResponse:
+    """Create an exact allowlist rule in Pi-hole and record an audit log entry."""
+    try:
+        rule = await service.add_domain_rule(
+            domain=payload.domain,
+            rule_type="allow",
+            comment=payload.comment,
+        )
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+    await record_audit_log(
+        session=session,
+        action="dns.domain_allow",
+        target_type="domain_rule",
+        user_id=admin_user.id,
+        target_id=rule.domain,
+        details={"rule_type": "allow", "comment": payload.comment},
+    )
+    return rule
+
+
+@router.delete(
+    "/domains/allow/{domain}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove an exact domain from the Pi-hole allowlist",
+)
+async def unallow_domain(
+    domain: str,
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> Response:
+    """Delete an exact allowlist rule from Pi-hole; returns 404 if absent."""
+    clean_domain = _validate_path_domain(domain)
+    try:
+        removed = await service.remove_domain_rule(domain=clean_domain, rule_type="allow")
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+    if not removed:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Allowed domain rule '{clean_domain}' not found.",
+        )
+
+    await record_audit_log(
+        session=session,
+        action="dns.domain_unallow",
+        target_type="domain_rule",
+        user_id=admin_user.id,
+        target_id=clean_domain,
+        details={"rule_type": "allow"},
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -55,6 +55,9 @@ NatWorking/
 - [DNS Architecture](docs/dns/dns-architecture.md)
 - [DNS Configuration Reference](docs/dns/dns-configuration.md)
 - [DNS Troubleshooting](docs/dns/troubleshooting.md)
+- [Pi-hole API Integration](docs/dns/pihole-api-integration.md)
+- [DNS API Reference](docs/dns/dns-api-reference.md)
+- [Step 7 Verification Report](docs/dns/verification-report.md)
 
 ---
 

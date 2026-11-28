@@ -7,7 +7,8 @@ services stay decoupled from Pi-hole's specific REST API details.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Optional
+from datetime import datetime
+from typing import List, Literal, Optional
 
 
 @dataclass(frozen=True)
@@ -24,9 +25,47 @@ class DNSSummaryStats:
 
     total_queries: int
     blocked_queries: int
+    allowed_queries: int
+    forwarded_queries: int
+    cached_queries: int
     percent_blocked: float
+    unique_domains: int
     domains_being_blocked: int
     active_clients: int
+
+
+@dataclass(frozen=True)
+class DNSQueryRecord:
+    """Normalized single DNS query log entry returned by the DNS engine."""
+
+    query_id: Optional[int]
+    timestamp: Optional[datetime]
+    domain: str
+    query_type: str
+    status: str
+    client_ip: Optional[str]
+    client_name: Optional[str]
+    reply_type: Optional[str]
+
+
+@dataclass(frozen=True)
+class DNSQueryPage:
+    """Paginated collection of DNS query records."""
+
+    queries: List[DNSQueryRecord]
+    total_records: int
+    filtered_records: int
+
+
+@dataclass(frozen=True)
+class DNSDomainRule:
+    """Normalized exact allow or deny domain rule stored in the DNS engine."""
+
+    domain: str
+    rule_type: Literal["allow", "deny"]
+    kind: Literal["exact", "regex"]
+    comment: Optional[str]
+    enabled: bool
 
 
 class DNSProvider(ABC):
@@ -55,11 +94,51 @@ class DNSProvider(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    async def get_recent_queries(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        domain: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> DNSQueryPage:
+        """Retrieve paginated recent DNS queries with optional filters."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def list_domain_rules(
+        self, rule_type: Literal["allow", "deny"]
+    ) -> List[DNSDomainRule]:
+        """List exact allow or deny domain rules configured in the DNS engine."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def add_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        comment: Optional[str] = None,
+    ) -> DNSDomainRule:
+        """Add an exact allow or deny domain rule to the DNS engine."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def remove_domain_rule(
+        self, domain: str, rule_type: Literal["allow", "deny"]
+    ) -> bool:
+        """Remove an exact allow or deny domain rule. Returns False if not found."""
+        raise NotImplementedError
+
+    @abstractmethod
     async def trigger_gravity_update(self) -> str:
         """Trigger a blocklist (Gravity) refresh inside the DNS engine."""
         raise NotImplementedError
 
     @abstractmethod
+    async def terminate_session(self) -> None:
+        """Cleanly terminate any active authenticated session with the DNS engine."""
+        raise NotImplementedError
+
+    @abstractmethod
     async def close(self) -> None:
-        """Release any underlying HTTP connection pools cleanly."""
+        """Terminate session if open and release HTTP connection pools cleanly."""
         raise NotImplementedError
