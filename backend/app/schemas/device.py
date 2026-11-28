@@ -158,3 +158,11 @@ class DeviceListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class DeviceIPListResponse(BaseModel):
+    """List of active and/or historical IP associations for a single device."""
+
+    device_id: uuid.UUID
+    ips: List[DeviceIPResponse]
+    total: int

@@ -2,7 +2,7 @@
 
 **LANShield** is a centralized, network-wide DNS filtering management system built to block identifiable advertising and tracking domains across connected LAN devices (websites/browsers, Smart TVs, mobile apps, and IoT devices) while transparently documenting DNS filtering limitations for OTT streaming platforms.
 
-> **Current Stage:** Stage 2 (Auth & Database Migrations) — PostgreSQL `users` and `audit_logs` managed via Alembic, Argon2id + JWT authentication (`/api/v1/auth/*`), protected Pi-hole DNS controls (`/api/v1/dns/*`), and React Login/Dashboard UI.
+> **Current Stage:** Stage 3, Step 9.4 — Device Management REST API (`/api/v1/devices/*`) implemented on top of `DeviceService` with admin JWT authorization, PostgreSQL IP history, and audit logging.
 
 ---
 
@@ -61,6 +61,7 @@ NatWorking/
 - [Device Management Design](docs/devices/device-management-design.md)
 - [Device Discovery Strategy](docs/devices/device-discovery-strategy.md)
 - [Device Repository & Service Layer](docs/devices/repository-and-service-layer.md)
+- [Device API Reference](docs/devices/device-api-reference.md)
 
 ---
 
