@@ -8,6 +8,7 @@ back completely instead of leaving partially committed state.
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import asyncio
 from typing import AsyncIterator, List
 from unittest.mock import AsyncMock, patch
 import uuid
@@ -297,6 +298,112 @@ async def test_auth_and_dns_audit_transaction_behavior() -> None:
                 delete(AuditLog).where(AuditLog.user_id == user_id)
             )
             user_row = await cleanup_session.get(User, user_id)
+            if user_row is not None:
+                await cleanup_session.delete(user_row)
+            await cleanup_session.commit()
+
+
+async def test_failed_audit_rolls_back_ip_deactivation() -> None:
+    """
+    Verify failed audit insertion during DELETE /api/v1/devices/{id}/ips/{ip}
+    returns HTTP 500, preserves is_active=True and prior last_seen_at, writes
+    no deactivation audit entry, and rolls back the transaction completely.
+    """
+    admin_id = uuid.uuid4()
+    admin_username = f"ip_tx_{admin_id.hex[:8]}"
+    device_id: uuid.UUID | None = None
+
+    try:
+        async with _postgres_session() as setup_session:
+            setup_session.add(
+                User(
+                    id=admin_id,
+                    username=admin_username,
+                    password_hash=hash_password("IpTxPass123!"),
+                    role="admin",
+                    is_active=True,
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+            await setup_session.commit()
+
+        async def override_db():
+            async with _postgres_session() as s:
+                yield s
+
+        app.dependency_overrides[get_db_session] = override_db
+        token = create_access_token(
+            user_id=str(admin_id), username=admin_username, role="admin"
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            reg = await client.post(
+                "/api/v1/devices",
+                headers=headers,
+                json={
+                    "name": "IP Deactivate Rollback Device",
+                    "ips": [{"ip_address": "192.168.99.30", "is_primary": True}],
+                },
+            )
+            assert reg.status_code == 201
+            device_id = uuid.UUID(reg.json()["id"])
+
+            async with _postgres_session() as baseline_session:
+                baseline_device = await baseline_session.get(Device, device_id)
+                assert baseline_device is not None
+                previous_updated_at = baseline_device.updated_at
+                previous_last_seen_at = baseline_device.ips[0].last_seen_at
+
+            # Advance wall clock slightly so an uncommitted/rolled-back timestamp check is conclusive
+            await asyncio.sleep(0.05)
+
+            with patch(
+                "app.api.v1.devices.record_audit_log",
+                new=AsyncMock(side_effect=RuntimeError("Simulated audit ip_deactivate failure")),
+            ):
+                fail_deact = await client.delete(
+                    f"/api/v1/devices/{device_id}/ips/192.168.99.30",
+                    headers=headers,
+                )
+
+            assert fail_deact.status_code == 500
+            assert "Simulated audit ip_deactivate failure" not in fail_deact.text
+
+        async with _postgres_session() as verify_session:
+            persisted_device = await verify_session.get(Device, device_id)
+            assert persisted_device is not None
+            assert persisted_device.updated_at == previous_updated_at
+
+            ip_rows = (
+                await verify_session.execute(
+                    select(DeviceIP).where(DeviceIP.device_id == device_id)
+                )
+            ).scalars().all()
+            assert len(ip_rows) == 1
+            assert ip_rows[0].is_active is True
+            assert ip_rows[0].is_primary is True
+            assert ip_rows[0].expires_at is None
+            assert ip_rows[0].last_seen_at == previous_last_seen_at
+
+            audits = (
+                await verify_session.execute(
+                    select(AuditLog).where(AuditLog.user_id == admin_id)
+                )
+            ).scalars().all()
+            assert [a.action for a in audits] == ["device.register"]
+    finally:
+        app.dependency_overrides.clear()
+        async with _postgres_session() as cleanup_session:
+            if device_id is not None:
+                row = await cleanup_session.get(Device, device_id)
+                if row is not None:
+                    await cleanup_session.delete(row)
+            await cleanup_session.execute(
+                delete(AuditLog).where(AuditLog.user_id == admin_id)
+            )
+            user_row = await cleanup_session.get(User, admin_id)
             if user_row is not None:
                 await cleanup_session.delete(user_row)
             await cleanup_session.commit()
