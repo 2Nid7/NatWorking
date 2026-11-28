@@ -12,6 +12,45 @@ from typing import Optional, Tuple
 # Matches 12 hexadecimal digits after stripping standard separators (`:`, `-`, `.`)
 _HEX_12_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
+# Matches RFC-compliant hostnames (labels of 1-63 alphanumeric/hyphen chars)
+_HOSTNAME_PATTERN = re.compile(
+    r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
+def normalize_and_validate_device_name(raw_name: str) -> str:
+    """
+    Validate and trim a human-friendly device name.
+
+    Ensures the name is non-empty after stripping whitespace and fits within
+    the `devices.name` 120-character database limit.
+    """
+    if not isinstance(raw_name, str):
+        raise ValueError("Device name must be a string.")
+    cleaned = raw_name.strip()
+    if not cleaned:
+        raise ValueError("Device name cannot be empty.")
+    if len(cleaned) > 120:
+        raise ValueError("Device name cannot exceed 120 characters.")
+    return cleaned
+
+
+def normalize_and_validate_hostname(raw_hostname: Optional[str]) -> Optional[str]:
+    """
+    Validate and lowercase an optional network hostname (`None` if blank).
+
+    Rejects whitespace, slashes, or invalid characters while allowing single-label
+    LAN hostnames (e.g., `nas`) and `.lan` / `.local` FQDNs.
+    """
+    if raw_hostname is None:
+        return None
+    cleaned = raw_hostname.strip().lower().rstrip(".")
+    if not cleaned:
+        return None
+    if not _HOSTNAME_PATTERN.match(cleaned):
+        raise ValueError(f"Invalid hostname format: {raw_hostname!r}")
+    return cleaned
+
 
 def normalize_and_validate_mac(raw_mac: Optional[str]) -> Optional[str]:
     """

@@ -1,0 +1,65 @@
+# LANShield — Device Repository & Service Layer Guide
+
+> **Stage 3 (Step 9.3) Documentation**  
+> **Purpose:** Explains in beginner-friendly language how `DeviceRepository`, `DeviceService`, IP address history, and duplicate active IP protection work together.
+
+---
+
+## 1. Repository vs. Service Layer (Why Separate Them?)
+
+In a clean backend architecture, database queries and business rules live in two separate layers:
+
+| Layer | File | What It Does | What It Does *Not* Do |
+| :--- | :--- | :--- | :--- |
+| **Repository** | [device_repo.py](../../backend/app/repositories/device_repo.py) | Runs SQLAlchemy queries (`SELECT`, `INSERT`, `UPDATE`, `DELETE`), pagination, and `INET`-to-string search casting. | Does **not** decide conflict policies, validate input rules, or roll back business errors. |
+| **Service** | [device_service.py](../../backend/app/services/device_service.py) | Enforces business rules, validates inputs, checks for MAC/active-IP conflicts, handles `IntegrityError` rollbacks, and returns Pydantic DTOs. | Does **not** write raw SQL or know about HTTP routes/status codes (`HTTPException`). |
+
+*(REST endpoints in Step 9.4 will call `DeviceService` and map domain exceptions like `DeviceNotFoundError` or `DuplicateDeviceConflictError` to HTTP `404` or `409`.)*
+
+---
+
+## 2. How a Device Registration Request Flows
+
+```text
+Caller passes DeviceCreateInput (validated by Pydantic + network_validators)
+        │
+        ▼
+DeviceService.register_device()
+  1. Checks if mac_address already belongs to another Device -> DuplicateDeviceConflictError
+  2. Checks each initial IPv4/IPv6 against active rows in device_ips -> DuplicateDeviceConflictError
+  3. Builds Device + initial DeviceIP rows (status, device_type, filtering_mode metadata)
+        │
+        ▼
+DeviceRepository.create_device()
+  4. Attaches DeviceIP rows via Device.ips relationship
+  5. Calls session.add(), commit(), refresh()
+        │
+        ▼
+Returns DeviceResponse (including UUID and serialized IPv4/IPv6 list)
+```
+
+---
+
+## 3. How IP Address History Works (`is_active`)
+
+Instead of deleting or overwriting an IP address when a router's DHCP lease expires:
+- Each row in `device_ips` has an `is_active` boolean (`true` = currently assigned, `false` = historical).
+- Calling `DeviceService.deactivate_ip(device_id, ip)` sets `is_active = false`, `is_primary = false`, and stamps `expires_at` / `last_seen_at`—**preserving the historical row** in PostgreSQL.
+- Calling `DeviceService.get_device_ip_history(device_id, active_only=False)` returns both current and past IPs, while `active_only=True` filters to active IPs only.
+- When `associate_ip()` sees an IP that is **already active on the same device**, it simply refreshes `last_seen_at` (`touch_device_ip`) without creating duplicate rows or altering historical records.
+
+---
+
+## 4. How Duplicate Active IPs Are Handled (No Silent Transfers)
+
+Suppose Phone A currently has `192.168.1.25` (`is_active = true`), and someone tries to assign `192.168.1.25` to Smart TV B:
+1. **Service check:** `DeviceService.associate_ip()` queries `get_active_ip_record("192.168.1.25")` and sees it belongs to Phone A (`existing_active.device_id != device.id`). It immediately raises `DuplicateDeviceConflictError` rather than silently stealing the IP.
+2. **Database safety net:** PostgreSQL enforces the partial unique index `uq_device_ips_active_ip` (`WHERE is_active = true`). Even under concurrent race conditions, PostgreSQL rejects a duplicate active IP with `IntegrityError`, which `DeviceService` catches, rolls back (`session.rollback()`), and translates into `DuplicateDeviceConflictError`.
+3. **Explicit reassignment workflow:** To move an IP after DHCP turnover, deactivate it on the old device first (`deactivate_ip`), then associate it with the new device (`associate_ip`). Both devices keep clean, accurate history.
+
+---
+
+## 5. Business Rules vs. Database Operations Summary
+
+- **Database operations (`DeviceRepository`):** `create_device`, `get_device_by_id`, `get_device_by_mac`, `list_devices`, `search_devices`, `update_device`, `delete_device`, `get_device_ips`, `get_active_ip_record`, `get_device_active_ip_record`, `clear_primary_flag`, `add_device_ip`, `touch_device_ip`, `deactivate_device_ip`.
+- **Business rules (`DeviceService` & validators):** Normalizing names/hostnames/MACs/IPs, flagging locally administered MACs (`is_randomized_mac` as an IEEE 802.3 indicator, not proof of randomization), preserving `filtering_mode` as metadata only, rejecting cross-device active IP transfers, refreshing `last_seen_at` on re-observation, and rolling back on `IntegrityError`.

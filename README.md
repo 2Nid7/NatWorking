@@ -58,6 +58,9 @@ NatWorking/
 - [Pi-hole API Integration](docs/dns/pihole-api-integration.md)
 - [DNS API Reference](docs/dns/dns-api-reference.md)
 - [Step 7 Verification Report](docs/dns/verification-report.md)
+- [Device Management Design](docs/devices/device-management-design.md)
+- [Device Discovery Strategy](docs/devices/device-discovery-strategy.md)
+- [Device Repository & Service Layer](docs/devices/repository-and-service-layer.md)
 
 ---
 
