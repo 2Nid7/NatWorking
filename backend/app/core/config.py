@@ -26,6 +26,15 @@ class Settings(BaseSettings):
     # Allowed frontend origins for Cross-Origin Resource Sharing (CORS)
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    # Authentication and JWT settings (must be overridden via .env in production)
+    JWT_SECRET_KEY: str = "dev-insecure-fallback-secret-change-in-env-32chars"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    COOKIE_SECURE: bool = False
+    INITIAL_ADMIN_USERNAME: str = "admin"
+    INITIAL_ADMIN_PASSWORD: str = ""
+
     # PostgreSQL connection settings (credentials must come from .env)
     POSTGRES_USER: str = "lanshield"
     POSTGRES_PASSWORD: str = ""

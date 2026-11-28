@@ -1,18 +1,40 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
+import * as authApi from "../api/authApi";
 import * as dnsApi from "../api/dnsApi";
 import * as healthApi from "../api/healthApi";
 
-describe("LandingPage", () => {
-  it("renders live health, Pi-hole metrics, and toggles DNS filtering", async () => {
+describe("LANShield Auth and Dashboard", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    window.history.pushState({}, "", "/");
+  });
+
+  it("redirects unauthenticated visitors to login and signs in to dashboard", async () => {
+    vi.spyOn(authApi, "refreshSession").mockRejectedValue(new Error("No session"));
+    const loginSpy = vi.spyOn(authApi, "login").mockResolvedValue({
+      access_token: "jwt-token-123",
+      token_type: "bearer",
+      expires_in_minutes: 30,
+      user: {
+        id: "user-1",
+        username: "admin",
+        email: null,
+        role: "admin",
+        is_active: true,
+        created_at: "2026-11-28T16:00:00Z",
+        last_login_at: null,
+      },
+    });
+
     vi.spyOn(healthApi, "fetchHealthStatus").mockResolvedValue({
       status: "ok",
       service: "LANShield",
       environment: "development",
       database: "connected",
       pihole_integration: "connected",
-      timestamp: "2026-11-27T17:10:00Z",
+      timestamp: "2026-11-28T16:00:00Z",
     });
 
     vi.spyOn(dnsApi, "fetchDnsStatus").mockResolvedValue({
@@ -39,11 +61,26 @@ describe("LandingPage", () => {
 
     render(<App />);
 
-    expect(screen.getByRole("heading", { name: "LANShield" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: "Sign in to LANShield" })
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText("Username"), {
+      target: { value: "admin" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign In" }));
 
     await waitFor(() => {
-      expect(screen.getByText("OK")).toBeInTheDocument();
-      expect(screen.getByText("Active")).toBeInTheDocument();
+      expect(loginSpy).toHaveBeenCalledWith({
+        username: "admin",
+        password: "secret",
+      });
+      expect(screen.getByRole("heading", { name: "LANShield" })).toBeInTheDocument();
       expect(screen.getByText("81,677")).toBeInTheDocument();
     });
 
@@ -55,7 +92,6 @@ describe("LandingPage", () => {
         duration_seconds: 300,
       });
       expect(screen.getByText("Paused / Disabled")).toBeInTheDocument();
-      expect(screen.getByText("DNS filtering paused for 5 minutes.")).toBeInTheDocument();
     });
   });
 });

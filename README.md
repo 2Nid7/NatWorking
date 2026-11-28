@@ -2,7 +2,7 @@
 
 **LANShield** is a centralized, network-wide DNS filtering management system built to block identifiable advertising and tracking domains across connected LAN devices (websites/browsers, Smart TVs, mobile apps, and IoT devices) while transparently documenting DNS filtering limitations for OTT streaming platforms.
 
-> **Current Stage:** Stage 2 — Pi-hole v6 DNS Engine connected to FastAPI via `PiholeV6Adapter` (`/api/v1/dns/status`, `/api/v1/dns/toggle`, `/api/v1/dns/gravity/refresh`) and surfaced on the React dashboard.
+> **Current Stage:** Stage 2 (Auth & Database Migrations) — PostgreSQL `users` and `audit_logs` managed via Alembic, Argon2id + JWT authentication (`/api/v1/auth/*`), protected Pi-hole DNS controls (`/api/v1/dns/*`), and React Login/Dashboard UI.
 
 ---
 
@@ -86,12 +86,13 @@ docker compose ps
 
 See [Pi-hole Setup Guide](docs/dns/pihole-setup.md) for DNS verification commands and Admin UI access (`http://127.0.0.1:8080/admin`).
 
-### 3. Set Up the Backend Virtual Environment
+### 3. Set Up the Backend Virtual Environment & Run Database Migrations
 **Windows (PowerShell):**
 ```powershell
 cd backend
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\alembic.exe upgrade head
 ```
 
 **Linux / macOS:**
@@ -99,7 +100,10 @@ python -m venv .venv
 cd backend
 python3 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
+./.venv/bin/alembic upgrade head
 ```
+
+On first backend startup, LANShield automatically seeds the initial admin user using `INITIAL_ADMIN_USERNAME` and `INITIAL_ADMIN_PASSWORD` from `.env`.
 
 ### 4. Install Frontend Dependencies
 ```bash

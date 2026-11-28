@@ -5,7 +5,7 @@ Sets up the async database engine, session factory, declarative base for future
 ORM models, and a real connectivity check helper used by the health endpoint.
 """
 
-from typing import Tuple
+from typing import AsyncIterator, Tuple
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
@@ -33,6 +33,16 @@ AsyncSessionLocal = async_sessionmaker(
     class_=AsyncSession,
     expire_on_commit=False,
 )
+
+
+async def get_db_session() -> AsyncIterator[AsyncSession]:
+    """
+    FastAPI dependency yielding an async PostgreSQL session per HTTP request.
+
+    Automatically closes the session when the request finishes.
+    """
+    async with AsyncSessionLocal() as session:
+        yield session
 
 
 async def check_database_connection() -> Tuple[bool, str]:

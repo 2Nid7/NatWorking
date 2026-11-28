@@ -7,6 +7,7 @@ import {
 import { fetchHealthStatus } from "../api/healthApi";
 import { DnsControlPanel } from "../components/DnsControlPanel";
 import { StatusCard } from "../components/StatusCard";
+import { useAuth } from "../context/AuthContext";
 import type { DNSStatusResponse } from "../types/dns";
 import type { HealthResponse } from "../types/health";
 
@@ -17,6 +18,7 @@ import type { HealthResponse } from "../types/health";
  * live PostgreSQL and Pi-hole connectivity along with DNS filtering controls.
  */
 export const LandingPage: React.FC = () => {
+  const { user, logout } = useAuth();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [dnsStatus, setDnsStatus] = useState<DNSStatusResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -108,7 +110,15 @@ export const LandingPage: React.FC = () => {
   return (
     <main className="page-container">
       <header className="hero">
-        <span className="badge">Stage 2 — Pi-hole FastAPI Integration</span>
+        <div className="hero-top">
+          <span className="badge">Stage 2 — Authenticated Control Plane</span>
+          <div className="user-bar">
+            <span className="muted">Signed in as <strong>{user?.username}</strong></span>
+            <button type="button" className="btn btn-secondary" onClick={logout}>
+              Logout
+            </button>
+          </div>
+        </div>
         <h1>LANShield</h1>
         <p>
           Centralized network-wide DNS filtering management system built with
