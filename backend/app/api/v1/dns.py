@@ -4,10 +4,11 @@ DNS Filtering Management API endpoints (`/api/v1/dns/*`).
 Protected by administrator JWT authentication (`require_admin`). Exposes safe
 REST endpoints to inspect Pi-hole health, live statistics, recent DNS queries,
 enable/disable/pause filtering, trigger Gravity updates, and manage exact
-block/allow domain rules while recording PostgreSQL audit logs.
+block/allow domain rules while committing PostgreSQL audit logs safely.
 """
 
-from typing import Optional
+import logging
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -37,6 +38,7 @@ from app.schemas.dns import (
 )
 from app.services.dns_service import DNSService
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/dns", tags=["DNS Filtering"])
 
 
@@ -74,8 +76,36 @@ def _validate_path_domain(domain: str) -> str:
         return validate_domain_value(domain)
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
+        ) from exc
+
+
+async def _commit_dns_audit(
+    session: AsyncSession,
+    admin_user: User,
+    action: str,
+    target_type: str,
+    target_id: str,
+    details: Dict[str, Any],
+) -> None:
+    """Stage an audit row via `record_audit_log` and commit the session cleanly."""
+    try:
+        await record_audit_log(
+            session=session,
+            action=action,
+            target_type=target_type,
+            user_id=admin_user.id,
+            target_id=target_id,
+            details=details,
+        )
+        await session.commit()
+    except Exception as exc:
+        await session.rollback()
+        logger.exception("Failed to commit DNS audit log '%s'.", action)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist audit record.",
         ) from exc
 
 
@@ -165,11 +195,11 @@ async def enable_dns_blocking(
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
 
-    await record_audit_log(
+    await _commit_dns_audit(
         session=session,
+        admin_user=admin_user,
         action="dns.enable",
         target_type="dns_engine",
-        user_id=admin_user.id,
         target_id="pihole",
         details={"enabled": True},
     )
@@ -194,11 +224,11 @@ async def disable_dns_blocking(
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
 
-    await record_audit_log(
+    await _commit_dns_audit(
         session=session,
+        admin_user=admin_user,
         action="dns.disable",
         target_type="dns_engine",
-        user_id=admin_user.id,
         target_id="pihole",
         details={"enabled": False, "duration_seconds": duration},
     )
@@ -225,11 +255,11 @@ async def toggle_dns_blocking(
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
 
-    await record_audit_log(
+    await _commit_dns_audit(
         session=session,
+        admin_user=admin_user,
         action="dns.toggle",
         target_type="dns_engine",
-        user_id=admin_user.id,
         target_id="pihole",
         details={
             "enabled": payload.enabled,
@@ -255,11 +285,11 @@ async def refresh_gravity(
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
 
-    await record_audit_log(
+    await _commit_dns_audit(
         session=session,
+        admin_user=admin_user,
         action="dns.gravity_refresh",
         target_type="dns_engine",
-        user_id=admin_user.id,
         target_id="pihole",
         details={"message": result.message},
     )
@@ -304,11 +334,11 @@ async def block_domain(
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
 
-    await record_audit_log(
+    await _commit_dns_audit(
         session=session,
+        admin_user=admin_user,
         action="dns.domain_block",
         target_type="domain_rule",
-        user_id=admin_user.id,
         target_id=rule.domain,
         details={"rule_type": "deny", "comment": payload.comment},
     )
@@ -339,11 +369,11 @@ async def unblock_domain(
             detail=f"Blocked domain rule '{clean_domain}' not found.",
         )
 
-    await record_audit_log(
+    await _commit_dns_audit(
         session=session,
+        admin_user=admin_user,
         action="dns.domain_unblock",
         target_type="domain_rule",
-        user_id=admin_user.id,
         target_id=clean_domain,
         details={"rule_type": "deny"},
     )
@@ -388,11 +418,11 @@ async def allow_domain(
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
 
-    await record_audit_log(
+    await _commit_dns_audit(
         session=session,
+        admin_user=admin_user,
         action="dns.domain_allow",
         target_type="domain_rule",
-        user_id=admin_user.id,
         target_id=rule.domain,
         details={"rule_type": "allow", "comment": payload.comment},
     )
@@ -423,11 +453,11 @@ async def unallow_domain(
             detail=f"Allowed domain rule '{clean_domain}' not found.",
         )
 
-    await record_audit_log(
+    await _commit_dns_audit(
         session=session,
+        admin_user=admin_user,
         action="dns.domain_unallow",
         target_type="domain_rule",
-        user_id=admin_user.id,
         target_id=clean_domain,
         details={"rule_type": "allow"},
     )

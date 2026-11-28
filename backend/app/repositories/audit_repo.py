@@ -17,7 +17,13 @@ async def record_audit_log(
     target_id: Optional[str] = None,
     details: Optional[Dict[str, Any]] = None,
 ) -> AuditLog:
-    """Insert and commit an immutable audit trail entry in PostgreSQL."""
+    """
+    Stage and flush an audit trail entry inside the caller's active transaction.
+
+    Note: Intentionally calls `flush()` instead of `commit()` so the caller owns
+    the transaction boundary and can commit or roll back the business mutation
+    and its audit entry atomically.
+    """
     entry = AuditLog(
         user_id=user_id,
         action=action,
@@ -26,6 +32,5 @@ async def record_audit_log(
         details=details or {},
     )
     session.add(entry)
-    await session.commit()
-    await session.refresh(entry)
+    await session.flush()
     return entry

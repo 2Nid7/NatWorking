@@ -63,3 +63,22 @@ Suppose Phone A currently has `192.168.1.25` (`is_active = true`), and someone t
 
 - **Database operations (`DeviceRepository`):** `create_device`, `get_device_by_id`, `get_device_by_mac`, `list_devices`, `search_devices`, `update_device`, `delete_device`, `get_device_ips`, `get_active_ip_record`, `get_device_active_ip_record`, `clear_primary_flag`, `add_device_ip`, `touch_device_ip`, `deactivate_device_ip`.
 - **Business rules (`DeviceService` & validators):** Normalizing names/hostnames/MACs/IPs, flagging locally administered MACs (`is_randomized_mac` as an IEEE 802.3 indicator, not proof of randomization), preserving `filtering_mode` as metadata only, rejecting cross-device active IP transfers, refreshing `last_seen_at` on re-observation, and rolling back on `IntegrityError`.
+
+---
+
+## 6. Atomic Transaction Ownership (`flush()` vs. `commit()` & Rollback)
+
+### Why Repositories Never Call `commit()`
+In SQLAlchemy:
+- **`flush()`** sends `INSERT` / `UPDATE` / `DELETE` SQL statements to PostgreSQL inside the **currently open transaction** so database constraints (`UNIQUE`, `CHECK`, foreign keys) are checked and generated fields (`created_at`, `id`) are populated—**without** making changes permanent yet.
+- **`commit()`** permanently saves **everything** flushed in that transaction so far.
+- **`rollback()`** undoes **everything** flushed in that transaction since it started.
+
+### How LANShield Prevents Half-Finished Mutations
+1. **Authentication runs first:** `require_admin` reads the current `User` using `get_db_session()`, which automatically starts SQLAlchemy's transaction on that `AsyncSession` (we avoid calling `session.begin()` afterward so there are no nested-transaction errors).
+2. **Device mutation flushes:** The API route calls `DeviceService.<method>(..., commit=False)`, which calls `DeviceRepository` and `flush()`es the device or IP change.
+3. **Audit entry flushes:** The API route calls `record_audit_log(...)`, which adds the `AuditLog` row and `flush()`es it in the **exact same transaction**.
+4. **Single `commit()` or full `rollback()`:**
+   - If **both** succeed -> the route executes a single `await session.commit()`, saving the device change and its audit log atomically.
+   - If **either** fails (validation error, conflict, or an unexpected database error during audit insertion) -> `await session.rollback()` runs, leaving zero partial rows in PostgreSQL.
+5. **Standalone `DeviceService` usage:** When `DeviceService` is called directly outside an API transaction (`commit=True`, default), `DeviceService` itself owns the single `commit()` / `rollback()` boundary.

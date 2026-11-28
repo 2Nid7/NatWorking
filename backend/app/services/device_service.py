@@ -2,7 +2,9 @@
 Business logic service for managing LAN devices and their IP history.
 
 Keeps validation, conflict rules, and orchestration separate from raw SQL
-queries (which stay inside `DeviceRepository`).
+queries (`DeviceRepository`). Repository writes flush only; `DeviceService`
+commits when invoked standalone (`commit=True`) or defers committing to an
+outer atomic unit-of-work (`commit=False`, e.g., when paired with audit logs).
 """
 
 from datetime import datetime, timezone
@@ -53,7 +55,9 @@ class DeviceService:
         self._session = session
         self._repo = repository or DeviceRepository(session)
 
-    async def register_device(self, data: DeviceCreateInput) -> DeviceResponse:
+    async def register_device(
+        self, data: DeviceCreateInput, commit: bool = True
+    ) -> DeviceResponse:
         """
         Register a new device with optional initial IPv4/IPv6 associations.
 
@@ -116,6 +120,8 @@ class DeviceService:
 
         try:
             created = await self._repo.create_device(device, initial_ips=initial_ip_rows)
+            if commit:
+                await self._session.commit()
         except IntegrityError as exc:
             await self._session.rollback()
             raise DuplicateDeviceConflictError(
@@ -184,7 +190,10 @@ class DeviceService:
         )
 
     async def update_device(
-        self, device_id: uuid.UUID, data: DeviceUpdateInput
+        self,
+        device_id: uuid.UUID,
+        data: DeviceUpdateInput,
+        commit: bool = True,
     ) -> DeviceResponse:
         """Update device metadata after checking existence and MAC uniqueness."""
         device = await self._repo.get_device_by_id(device_id)
@@ -232,6 +241,8 @@ class DeviceService:
 
         try:
             updated = await self._repo.update_device(device, **updates)
+            if commit:
+                await self._session.commit()
         except IntegrityError as exc:
             await self._session.rollback()
             raise DuplicateDeviceConflictError(
@@ -240,15 +251,22 @@ class DeviceService:
 
         return DeviceResponse.model_validate(updated)
 
-    async def delete_device(self, device_id: uuid.UUID) -> None:
+    async def delete_device(
+        self, device_id: uuid.UUID, commit: bool = True
+    ) -> None:
         """Delete a device and cascade-remove its IP associations."""
         device = await self._repo.get_device_by_id(device_id)
         if device is None:
             raise DeviceNotFoundError(f"Device '{device_id}' was not found.")
         await self._repo.delete_device(device)
+        if commit:
+            await self._session.commit()
 
     async def associate_ip(
-        self, device_id: uuid.UUID, data: DeviceIPCreateInput
+        self,
+        device_id: uuid.UUID,
+        data: DeviceIPCreateInput,
+        commit: bool = True,
     ) -> DeviceIPResponse:
         """
         Associate an IPv4/IPv6 address with a device without losing history.
@@ -281,6 +299,8 @@ class DeviceService:
                 is_primary=data.is_primary if data.is_primary else None,
                 expires_at=data.expires_at,
             )
+            if commit:
+                await self._session.commit()
             return DeviceIPResponse.model_validate(updated_ip)
 
         if data.is_primary:
@@ -301,6 +321,8 @@ class DeviceService:
 
         try:
             saved = await self._repo.add_device_ip(device=device, ip_record=new_ip)
+            if commit:
+                await self._session.commit()
         except IntegrityError as exc:
             await self._session.rollback()
             raise DuplicateDeviceConflictError(
@@ -310,7 +332,10 @@ class DeviceService:
         return DeviceIPResponse.model_validate(saved)
 
     async def deactivate_ip(
-        self, device_id: uuid.UUID, ip_address: str
+        self,
+        device_id: uuid.UUID,
+        ip_address: str,
+        commit: bool = True,
     ) -> DeviceIPResponse:
         """
         Mark an active IP association inactive while preserving its history row.
@@ -335,6 +360,8 @@ class DeviceService:
         deactivated = await self._repo.deactivate_device_ip(
             device=device, ip_record=active_record
         )
+        if commit:
+            await self._session.commit()
         return DeviceIPResponse.model_validate(deactivated)
 
     async def get_device_ip_history(

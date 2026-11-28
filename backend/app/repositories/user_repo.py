@@ -1,5 +1,8 @@
 """
 Database repository for `User` queries and updates.
+
+Write methods use `flush()` so the calling service/workflow owns the commit
+and rollback transaction boundary.
 """
 
 from datetime import datetime, timezone
@@ -43,7 +46,7 @@ async def create_user(
     role: str = "admin",
     email: Optional[str] = None,
 ) -> User:
-    """Insert and commit a new user account."""
+    """Stage and flush a new user account inside the caller's transaction."""
     user = User(
         username=username,
         email=email,
@@ -52,20 +55,20 @@ async def create_user(
         is_active=True,
     )
     session.add(user)
-    await session.commit()
+    await session.flush()
     await session.refresh(user)
     return user
 
 
 async def update_last_login(session: AsyncSession, user: User) -> None:
-    """Record the current UTC timestamp as the user's `last_login_at`."""
+    """Update `last_login_at` and flush within the caller's active transaction."""
     user.last_login_at = datetime.now(timezone.utc)
-    await session.commit()
+    await session.flush()
 
 
 async def update_user_password(
     session: AsyncSession, user: User, new_password_hash: str
 ) -> None:
-    """Persist a newly hashed Argon2id password for an existing user."""
+    """Update a user's Argon2id password hash and flush within the caller's transaction."""
     user.password_hash = new_password_hash
-    await session.commit()
+    await session.flush()

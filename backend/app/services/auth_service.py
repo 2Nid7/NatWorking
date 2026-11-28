@@ -52,15 +52,20 @@ class AuthService:
                 detail="User account is disabled.",
             )
 
-        await update_last_login(self._session, user)
-        await record_audit_log(
-            session=self._session,
-            action="auth.login",
-            target_type="user",
-            user_id=user.id,
-            target_id=str(user.id),
-            details={"username": user.username},
-        )
+        try:
+            await update_last_login(self._session, user)
+            await record_audit_log(
+                session=self._session,
+                action="auth.login",
+                target_type="user",
+                user_id=user.id,
+                target_id=str(user.id),
+                details={"username": user.username},
+            )
+            await self._session.commit()
+        except Exception:
+            await self._session.rollback()
+            raise
 
         access_token = create_access_token(
             user_id=str(user.id), username=user.username, role=user.role
@@ -113,11 +118,16 @@ class AuthService:
                 detail="Current password is incorrect.",
             )
 
-        await update_user_password(self._session, user, hash_password(new_password))
-        await record_audit_log(
-            session=self._session,
-            action="auth.password_change",
-            target_type="user",
-            user_id=user.id,
-            target_id=str(user.id),
-        )
+        try:
+            await update_user_password(self._session, user, hash_password(new_password))
+            await record_audit_log(
+                session=self._session,
+                action="auth.password_change",
+                target_type="user",
+                user_id=user.id,
+                target_id=str(user.id),
+            )
+            await self._session.commit()
+        except Exception:
+            await self._session.rollback()
+            raise

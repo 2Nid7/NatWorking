@@ -39,5 +39,6 @@ async def ensure_initial_admin(session: AsyncSession) -> bool:
         password_hash=hash_password(settings.INITIAL_ADMIN_PASSWORD),
         role="admin",
     )
+    await session.commit()
     logger.info("Seeded initial admin user '%s'.", settings.INITIAL_ADMIN_USERNAME)
     return True

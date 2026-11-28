@@ -2,11 +2,13 @@
 Device Management REST API endpoints (`/api/v1/devices/*`).
 
 Exposes `DeviceService` safely behind administrator JWT authentication
-(`require_admin`), maps domain errors to clear HTTP status codes, and records
-PostgreSQL audit logs for successful mutations only.
+(`require_admin`). Each mutating endpoint owns a single atomic transaction
+boundary so the device/IP mutation and its PostgreSQL `audit_logs` record
+commit together—or roll back together if either operation fails.
 """
 
-from typing import Optional
+import logging
+from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,7 +35,10 @@ from app.services.device_exceptions import (
 )
 from app.services.device_service import DeviceService
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/devices", tags=["Devices"])
+
+_T = TypeVar("_T")
 
 
 def get_device_service(
@@ -66,6 +71,47 @@ def _map_device_error(exc: DeviceServiceError) -> HTTPException:
     )
 
 
+async def _run_atomic_mutation(
+    session: AsyncSession,
+    operation: Callable[[], Awaitable[_T]],
+    admin_user: User,
+    action: str,
+    target_type: str,
+    target_id_fn: Callable[[_T], str],
+    details_fn: Callable[[_T], Dict[str, Any]],
+) -> _T:
+    """
+    Execute a device/IP mutation and its audit log inside one atomic transaction.
+
+    Note: `require_admin` has already run a SELECT on `session`, so SQLAlchemy's
+    autobegin transaction is already open. Calling `flush()` inside the service
+    and repository and calling a single `session.commit()` here avoids nested
+    transaction errors while guaranteeing full rollback if audit logging fails.
+    """
+    try:
+        result = await operation()
+        await record_audit_log(
+            session=session,
+            action=action,
+            target_type=target_type,
+            user_id=admin_user.id,
+            target_id=target_id_fn(result),
+            details=details_fn(result),
+        )
+        await session.commit()
+        return result
+    except DeviceServiceError as exc:
+        await session.rollback()
+        raise _map_device_error(exc) from exc
+    except Exception as exc:
+        await session.rollback()
+        logger.exception("Atomic device operation '%s' failed; rolled back.", action)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Device operation failed due to an internal error.",
+        ) from exc
+
+
 @router.post(
     "",
     response_model=DeviceResponse,
@@ -79,29 +125,23 @@ async def register_device(
     service: DeviceService = Depends(get_device_service),
 ) -> DeviceResponse:
     """
-    Register a new device with optional initial IPv4/IPv6 addresses.
+    Register a new device with optional initial IPv4/IPv6 addresses atomically.
 
     Note: `filtering_mode` is saved as configuration metadata only at this stage.
     """
-    try:
-        created = await service.register_device(payload)
-    except DeviceServiceError as exc:
-        raise _map_device_error(exc) from exc
-
-    # Record audit event strictly after registration succeeds
-    await record_audit_log(
+    return await _run_atomic_mutation(
         session=session,
+        operation=lambda: service.register_device(payload, commit=False),
+        admin_user=admin_user,
         action="device.register",
         target_type="device",
-        user_id=admin_user.id,
-        target_id=str(created.id),
-        details={
+        target_id_fn=lambda created: str(created.id),
+        details_fn=lambda created: {
             "name": created.name,
             "device_type": created.device_type.value,
             "ip_count": len(created.ips),
         },
     )
-    return created
 
 
 @router.get(
@@ -178,21 +218,16 @@ async def update_device(
     session: AsyncSession = Depends(get_db_session),
     service: DeviceService = Depends(get_device_service),
 ) -> DeviceResponse:
-    """Partially update device name, category, MAC, status, or filtering metadata."""
-    try:
-        updated = await service.update_device(device_id, payload)
-    except DeviceServiceError as exc:
-        raise _map_device_error(exc) from exc
-
-    await record_audit_log(
+    """Partially update device metadata and record audit log in one transaction."""
+    return await _run_atomic_mutation(
         session=session,
+        operation=lambda: service.update_device(device_id, payload, commit=False),
+        admin_user=admin_user,
         action="device.update",
         target_type="device",
-        user_id=admin_user.id,
-        target_id=str(updated.id),
-        details={"updated_fields": sorted(payload.model_fields_set)},
+        target_id_fn=lambda updated: str(updated.id),
+        details_fn=lambda _updated: {"updated_fields": sorted(payload.model_fields_set)},
     )
-    return updated
 
 
 @router.delete(
@@ -206,19 +241,15 @@ async def delete_device(
     session: AsyncSession = Depends(get_db_session),
     service: DeviceService = Depends(get_device_service),
 ) -> Response:
-    """Delete a device record (cascading IP associations) and record an audit event."""
-    try:
-        await service.delete_device(device_id)
-    except DeviceServiceError as exc:
-        raise _map_device_error(exc) from exc
-
-    await record_audit_log(
+    """Delete a device and record its audit event in the same atomic transaction."""
+    await _run_atomic_mutation(
         session=session,
+        operation=lambda: service.delete_device(device_id, commit=False),
+        admin_user=admin_user,
         action="device.delete",
         target_type="device",
-        user_id=admin_user.id,
-        target_id=str(device_id),
-        details={"deleted": True},
+        target_id_fn=lambda _res: str(device_id),
+        details_fn=lambda _res: {"deleted": True},
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -258,25 +289,22 @@ async def associate_device_ip(
     session: AsyncSession = Depends(get_db_session),
     service: DeviceService = Depends(get_device_service),
 ) -> DeviceIPResponse:
-    """Associate a new active IP or refresh `last_seen_at` if already active on this device."""
-    try:
-        ip_record = await service.associate_ip(device_id=device_id, data=payload)
-    except DeviceServiceError as exc:
-        raise _map_device_error(exc) from exc
-
-    await record_audit_log(
+    """Associate a new active IP (or refresh `last_seen_at`) and audit atomically."""
+    return await _run_atomic_mutation(
         session=session,
+        operation=lambda: service.associate_ip(
+            device_id=device_id, data=payload, commit=False
+        ),
+        admin_user=admin_user,
         action="device.ip_associate",
         target_type="device_ip",
-        user_id=admin_user.id,
-        target_id=str(device_id),
-        details={
+        target_id_fn=lambda _ip: str(device_id),
+        details_fn=lambda ip_record: {
             "ip_address": ip_record.ip_address,
             "ip_version": ip_record.ip_version,
             "is_primary": ip_record.is_primary,
         },
     )
-    return ip_record
 
 
 @router.delete(
@@ -291,22 +319,15 @@ async def deactivate_device_ip(
     session: AsyncSession = Depends(get_db_session),
     service: DeviceService = Depends(get_device_service),
 ) -> DeviceIPResponse:
-    """
-    Deactivate an active IP association (`is_active=false`) without deleting history.
-    """
-    try:
-        deactivated = await service.deactivate_ip(
-            device_id=device_id, ip_address=ip_address
-        )
-    except DeviceServiceError as exc:
-        raise _map_device_error(exc) from exc
-
-    await record_audit_log(
+    """Deactivate an active IP association (`is_active=false`) and audit atomically."""
+    return await _run_atomic_mutation(
         session=session,
+        operation=lambda: service.deactivate_ip(
+            device_id=device_id, ip_address=ip_address, commit=False
+        ),
+        admin_user=admin_user,
         action="device.ip_deactivate",
         target_type="device_ip",
-        user_id=admin_user.id,
-        target_id=str(device_id),
-        details={"ip_address": deactivated.ip_address},
+        target_id_fn=lambda _ip: str(device_id),
+        details_fn=lambda deactivated: {"ip_address": deactivated.ip_address},
     )
-    return deactivated

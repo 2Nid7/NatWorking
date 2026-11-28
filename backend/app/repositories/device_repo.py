@@ -1,8 +1,9 @@
 """
 PostgreSQL repository for `Device` and `DeviceIP` persistence operations.
 
-All SQLAlchemy queries and database mutations live here, keeping database
-details cleanly separated from business rules in `DeviceService`.
+All SQLAlchemy queries and database mutations live here. Write methods use
+`flush()` (never `commit()`) so callers (`DeviceService` or API transaction
+boundaries) can combine device mutations and audit logs atomically.
 """
 
 from datetime import datetime, timezone
@@ -32,13 +33,15 @@ class DeviceRepository:
         device: Device,
         initial_ips: Optional[List[DeviceIP]] = None,
     ) -> Device:
-        """Persist a new `Device` and optional initial `DeviceIP` associations."""
+        """Stage and flush a new `Device` and optional initial `DeviceIP` rows."""
         if initial_ips:
             for ip_row in initial_ips:
                 device.ips.append(ip_row)
 
         self._session.add(device)
-        await self._session.commit()
+        # Flush sends INSERTs to PostgreSQL (checking constraints & generating defaults)
+        # without committing so caller-owned audit logs share this transaction.
+        await self._session.flush()
         await self._session.refresh(device)
         return device
 
@@ -61,9 +64,7 @@ class DeviceRepository:
         status: Optional[str] = None,
         device_type: Optional[str] = None,
     ) -> Tuple[List[Device], int]:
-        """
-        Retrieve a paginated list of devices and the total matching row count.
-        """
+        """Retrieve a paginated list of devices and the total matching row count."""
         filters = []
         if status is not None:
             filters.append(Device.status == status)
@@ -124,19 +125,19 @@ class DeviceRepository:
         return rows, total
 
     async def update_device(self, device: Device, **fields: Any) -> Device:
-        """Apply updated field values to an existing `Device` and commit."""
+        """Apply updated fields to an existing `Device` and flush within transaction."""
         for key, value in fields.items():
             setattr(device, key, value)
         device.updated_at = _utc_now()
 
-        await self._session.commit()
+        await self._session.flush()
         await self._session.refresh(device)
         return device
 
     async def delete_device(self, device: Device) -> None:
-        """Delete a device (PostgreSQL ON DELETE CASCADE removes its IP rows)."""
+        """Stage deletion of a device and flush (cascades `device_ips` in DB)."""
         await self._session.delete(device)
-        await self._session.commit()
+        await self._session.flush()
 
     async def get_device_ips(
         self, device_id: uuid.UUID, active_only: bool = False
@@ -188,12 +189,12 @@ class DeviceRepository:
         await self._session.execute(stmt)
 
     async def add_device_ip(self, device: Device, ip_record: DeviceIP) -> DeviceIP:
-        """Persist a new `DeviceIP` association and update the device's `last_seen_at`."""
+        """Flush a new `DeviceIP` association and update the device's `last_seen_at`."""
         now = _utc_now()
         device.last_seen_at = now
         device.updated_at = now
         self._session.add(ip_record)
-        await self._session.commit()
+        await self._session.flush()
         await self._session.refresh(ip_record)
         await self._session.refresh(device, attribute_names=["ips"])
         return ip_record
@@ -205,7 +206,7 @@ class DeviceRepository:
         is_primary: Optional[bool] = None,
         expires_at: Optional[datetime] = None,
     ) -> DeviceIP:
-        """Refresh `last_seen_at` when an already-active IP is observed again."""
+        """Refresh `last_seen_at` and flush when an active IP is observed again."""
         now = _utc_now()
         ip_record.last_seen_at = now
         if is_primary is not None:
@@ -215,7 +216,7 @@ class DeviceRepository:
         device.last_seen_at = now
         device.updated_at = now
 
-        await self._session.commit()
+        await self._session.flush()
         await self._session.refresh(ip_record)
         return ip_record
 
@@ -225,7 +226,7 @@ class DeviceRepository:
         ip_record: DeviceIP,
     ) -> DeviceIP:
         """
-        Mark an active IP association inactive while preserving historical data.
+        Mark an active IP association inactive and flush while preserving history.
         """
         now = _utc_now()
         ip_record.is_active = False
@@ -235,7 +236,7 @@ class DeviceRepository:
             ip_record.expires_at = now
         device.updated_at = now
 
-        await self._session.commit()
+        await self._session.flush()
         await self._session.refresh(ip_record)
         await self._session.refresh(device, attribute_names=["ips"])
         return ip_record
