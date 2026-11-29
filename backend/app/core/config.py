@@ -6,9 +6,11 @@ validate their types, and provide typed settings across the FastAPI backend.
 """
 
 from pathlib import Path
-from typing import List
+from typing import FrozenSet, List
 from pydantic import computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.network_validators import normalize_and_validate_ip
 
 # Resolve the project root directory (three levels up from backend/app/core/config.py)
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -46,6 +48,10 @@ class Settings(BaseSettings):
     PIHOLE_BASE_URL: str = "http://127.0.0.1:8080"
     PIHOLE_API_PASSWORD: str = ""
 
+    # Comma-separated exact IPv4/IPv6 addresses belonging to shared DNS infrastructure
+    # (loopback and Docker bridge NAT gateway) that must not be attributed to an end device.
+    LANSHIELD_SHARED_DNS_CLIENT_IPS: str = "127.0.0.1,::1,172.18.0.1"
+
     # Tell Pydantic where to locate the .env file and ignore unrelated frontend vars
     model_config = SettingsConfigDict(
         env_file=str(ROOT_DIR / ".env"),
@@ -59,6 +65,20 @@ class Settings(BaseSettings):
         """Split comma-separated CORS_ORIGINS into a clean list of URLs."""
         # Strip surrounding whitespace and skip empty items
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+
+    @computed_field
+    @property
+    def shared_dns_client_ips(self) -> FrozenSet[str]:
+        """Normalize configured infrastructure DNS client IPs for exact matching."""
+        # Split comma-separated config entries and ignore whitespace-only segments.
+        raw_items = [
+            item.strip()
+            for item in self.LANSHIELD_SHARED_DNS_CLIENT_IPS.split(",")
+            if item.strip()
+        ]
+        # Normalize both IPv4 and IPv6 strings (e.g., 0:0:0:0:0:0:0:1 -> ::1).
+        normalized = [normalize_and_validate_ip(item)[0] for item in raw_items]
+        return frozenset(normalized)
 
     @computed_field
     @property

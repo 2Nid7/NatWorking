@@ -49,3 +49,16 @@ class FilteringMode(str, Enum):
     STRICT = "strict"
     BYPASS = "bypass"
     CUSTOM = "custom"
+
+
+class AttributionStatus(str, Enum):
+    """Outcome of attributing a DNS query client IP to a registered device."""
+
+    # Exactly one active or historical DeviceIP ownership window matched.
+    ATTRIBUTED = "attributed"
+    # Client IP had no registered owner at the query timestamp (or missing/invalid IP).
+    UNREGISTERED = "unregistered"
+    # Multiple registered devices had overlapping ownership windows at query time.
+    AMBIGUOUS = "ambiguous"
+    # Query came from configured loopback or shared NAT/Docker gateway infrastructure.
+    INFRASTRUCTURE_SHARED = "infrastructure_shared"
