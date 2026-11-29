@@ -10,7 +10,8 @@ timeouts, and strict credential redaction in all logs/errors.
 import asyncio
 from datetime import datetime, timezone
 import logging
-from typing import Any, Dict, List, Literal, Optional
+import math
+from typing import Any, Dict, List, Literal, Optional, Union
 import httpx
 
 from app.core.config import settings
@@ -29,6 +30,106 @@ from app.integrations.pihole.exceptions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _to_utc_unix_timestamp(value: datetime, field_name: str) -> Union[int, float]:
+    """
+    Validate a timezone-aware datetime, normalize to UTC, and convert to Unix epoch seconds.
+
+    Rejects naive datetimes explicitly so local system timezones are never
+    silently assumed to be UTC.
+    """
+    # Ensure caller passed a genuine datetime instance before inspecting tzinfo.
+    if not isinstance(value, datetime):
+        raise ValueError(f"{field_name} must be a datetime instance.")
+
+    # Naive datetimes have either tzinfo=None or utcoffset()=None; reject them safely.
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(
+            f"{field_name} must be timezone-aware (UTC or explicit offset); "
+            "naive datetimes are not allowed."
+        )
+
+    # Convert any fixed or named offset (for example +05:30) cleanly into UTC.
+    utc_value = value.astimezone(timezone.utc)
+    # Compute seconds since 1970-01-01T00:00:00Z.
+    epoch_seconds = utc_value.timestamp()
+    # Return an integer when exact to the second; otherwise keep sub-second precision.
+    if utc_value.microsecond == 0:
+        return int(epoch_seconds)
+    return epoch_seconds
+
+
+def _parse_utc_timestamp(raw_value: Any) -> Optional[datetime]:
+    """
+    Parse a Pi-hole Unix epoch timestamp safely into a UTC-aware datetime.
+
+    Returns None when the field is absent, boolean, non-finite, or malformed.
+    """
+    # Booleans subclass int in Python, so exclude them before numeric conversion.
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+
+    # Convert numeric or numeric-string epoch values into a floating-point count.
+    try:
+        numeric_value = float(raw_value)
+    except (TypeError, ValueError):
+        return None
+
+    # Reject NaN and infinite values that would raise errors during datetime creation.
+    if not math.isfinite(numeric_value):
+        return None
+
+    # Convert Unix epoch seconds to an explicit UTC datetime, guarding OS bounds.
+    try:
+        return datetime.fromtimestamp(numeric_value, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _parse_optional_int(raw_value: Any) -> Optional[int]:
+    """
+    Parse an optional integer metadata value (such as query ID or cursor) safely.
+
+    Returns None when absent or malformed instead of failing the whole query page.
+    """
+    # Ignore absent values and booleans (since True/False act like 1/0 as ints).
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+
+    # Return plain integers immediately without extra conversion overhead.
+    if isinstance(raw_value, int):
+        return raw_value
+
+    # Accept exact whole-number floats such as 69.0 without truncating fractions.
+    if isinstance(raw_value, float):
+        if math.isfinite(raw_value) and raw_value.is_integer():
+            return int(raw_value)
+        return None
+
+    # Parse clean numeric strings (for example "69") safely.
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if not stripped:
+            return None
+        try:
+            return int(stripped)
+        except ValueError:
+            return None
+
+    return None
+
+
+def _parse_non_negative_int(raw_value: Any, default: int) -> int:
+    """
+    Parse a non-negative integer count with a fallback default when missing or invalid.
+    """
+    # Reuse safe integer parsing so booleans and malformed strings never raise.
+    parsed = _parse_optional_int(raw_value)
+    # Fall back to the provided default when metadata is missing or negative.
+    if parsed is None or parsed < 0:
+        return default
+    return parsed
 
 
 class PiholeV6Adapter(DNSProvider):
@@ -229,59 +330,130 @@ class PiholeV6Adapter(DNSProvider):
         offset: int = 0,
         domain: Optional[str] = None,
         status: Optional[str] = None,
+        client_ip: Optional[str] = None,
+        from_ts: Optional[datetime] = None,
+        until_ts: Optional[datetime] = None,
+        cursor: Optional[int] = None,
     ) -> DNSQueryPage:
-        """Query `GET /api/queries` with pagination and optional filters."""
+        """
+        Query `GET /api/queries` with server-side filters and pagination metadata.
+
+        Converts timezone-aware `from_ts`/`until_ts` arguments to UTC Unix
+        timestamps and rejects naive datetimes before sending HTTP requests.
+        """
+        # Convert optional datetime bounds to UTC Unix timestamps before querying.
+        from_epoch = (
+            _to_utc_unix_timestamp(from_ts, "from_ts")
+            if from_ts is not None
+            else None
+        )
+        until_epoch = (
+            _to_utc_unix_timestamp(until_ts, "until_ts")
+            if until_ts is not None
+            else None
+        )
+        # Catch inverted time ranges early instead of issuing a pointless API call.
+        if (
+            from_epoch is not None
+            and until_epoch is not None
+            and from_epoch > until_epoch
+        ):
+            raise ValueError("from_ts must be earlier than or equal to until_ts.")
+
+        # Preserve existing offset (`start`) and page size (`length`) query parameters.
         params: Dict[str, Any] = {"length": limit, "start": offset}
+        # Attach domain filter only when a non-empty string is given.
         if domain:
             params["domain"] = domain
+        # Attach DNS status filter only when a non-empty string is given.
         if status:
             params["status"] = status
+        # Strip surrounding whitespace from client_ip and forward when non-empty.
+        if client_ip is not None:
+            cleaned_client_ip = client_ip.strip()
+            if cleaned_client_ip:
+                params["client_ip"] = cleaned_client_ip
+        # Forward UTC Unix timestamp range parameters using Pi-hole v6 names.
+        if from_epoch is not None:
+            params["from"] = from_epoch
+        if until_epoch is not None:
+            params["until"] = until_epoch
+        # Forward cursor ID when callers request cursor-based pagination.
+        if cursor is not None:
+            params["cursor"] = cursor
 
+        # Execute authenticated GET /api/queries request through shared retry wrapper.
         response = await self._request("GET", "/api/queries", params=params)
-        data = response.json()
-        raw_queries = data.get("queries") or []
+        # Decode JSON safely and ensure top-level payload is a dictionary.
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise PiholeError("Pi-hole /api/queries returned invalid JSON.") from exc
+
+        if not isinstance(data, dict):
+            raise PiholeError(
+                "Pi-hole /api/queries returned an unexpected response payload."
+            )
+
+        # Default to an empty list when Pi-hole omits or nulls the queries array.
+        raw_queries = data.get("queries")
+        if not isinstance(raw_queries, list):
+            raw_queries = []
 
         records: List[DNSQueryRecord] = []
         for item in raw_queries:
+            # Skip unexpected non-object items so one bad element does not fail the page.
             if not isinstance(item, dict):
                 continue
 
-            # Parse Unix epoch timestamp safely even if absent or malformed
-            raw_time = item.get("time")
-            parsed_time: Optional[datetime] = None
-            if isinstance(raw_time, (int, float)):
-                parsed_time = datetime.fromtimestamp(float(raw_time), tz=timezone.utc)
+            # Parse Unix epoch timestamp safely even if absent or malformed.
+            parsed_time = _parse_utc_timestamp(item.get("time"))
 
+            # Extract client metadata safely when client object is present.
             client_info = item.get("client")
-            client_ip: Optional[str] = None
-            client_name: Optional[str] = None
+            client_ip_val: Optional[str] = None
+            client_name_val: Optional[str] = None
             if isinstance(client_info, dict):
-                client_ip = client_info.get("ip")
-                client_name = client_info.get("name")
+                client_ip_val = client_info.get("ip")
+                client_name_val = client_info.get("name")
 
+            # Extract reply type metadata safely when reply object is present.
             reply_info = item.get("reply")
             reply_type: Optional[str] = None
             if isinstance(reply_info, dict):
                 reply_type = reply_info.get("type")
 
-            raw_id = item.get("id")
+            # Parse optional integer query ID safely without throwing on bad values.
+            parsed_query_id = _parse_optional_int(item.get("id"))
             records.append(
                 DNSQueryRecord(
-                    query_id=int(raw_id) if raw_id is not None else None,
+                    query_id=parsed_query_id,
                     timestamp=parsed_time,
                     domain=str(item.get("domain") or "unknown"),
                     query_type=str(item.get("type") or "UNKNOWN"),
                     status=str(item.get("status") or "UNKNOWN"),
-                    client_ip=str(client_ip) if client_ip else None,
-                    client_name=str(client_name) if client_name else None,
+                    client_ip=str(client_ip_val) if client_ip_val else None,
+                    client_name=str(client_name_val) if client_name_val else None,
                     reply_type=str(reply_type) if reply_type else None,
                 )
             )
 
+        # Parse pagination and buffer metadata safely, tolerating missing/malformed fields.
+        parsed_cursor = _parse_optional_int(data.get("cursor"))
+        parsed_earliest = _parse_utc_timestamp(data.get("earliest_timestamp"))
+        total_records = _parse_non_negative_int(
+            data.get("recordsTotal"), default=len(records)
+        )
+        filtered_records = _parse_non_negative_int(
+            data.get("recordsFiltered"), default=len(records)
+        )
+
         return DNSQueryPage(
             queries=records,
-            total_records=int(data.get("recordsTotal", len(records))),
-            filtered_records=int(data.get("recordsFiltered", len(records))),
+            total_records=total_records,
+            filtered_records=filtered_records,
+            cursor=parsed_cursor,
+            earliest_timestamp=parsed_earliest,
         )
 
     @staticmethod

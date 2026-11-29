@@ -71,6 +71,10 @@ class FakeDNSProvider(DNSProvider):
         offset: int = 0,
         domain: Optional[str] = None,
         status: Optional[str] = None,
+        client_ip: Optional[str] = None,
+        from_ts: Optional[datetime] = None,
+        until_ts: Optional[datetime] = None,
+        cursor: Optional[int] = None,
     ) -> DNSQueryPage:
         if self.fail_connection:
             raise PiholeConnectionError("Simulated offline Pi-hole")
@@ -80,7 +84,7 @@ class FakeDNSProvider(DNSProvider):
             domain=domain or "example.com",
             query_type="A",
             status=status or "FORWARDED",
-            client_ip="127.0.0.1",
+            client_ip=client_ip or "127.0.0.1",
             client_name="localhost",
             reply_type="IP",
         )

@@ -50,3 +50,13 @@ Pi-hole v6 REST API (`http://127.0.0.1:8080/api/*`)
    - During FastAPI shutdown (`lifespan` in `main.py`), `pihole_adapter.close()` sends `DELETE /api/auth` to close the Pi-hole session cleanly and closes the `httpx.AsyncClient` pool.
 4. **Credential Safety:**
    - Passwords, `sid`, and `csrf` tokens are **never** written to logs or returned in error messages. Transport/HTTP errors are translated into `PiholeConnectionError` (`503`) or `PiholeAuthError` (`502`).
+
+---
+
+## 3. Server-Side Query Filtering & UTC Normalization (`get_recent_queries`)
+
+`PiholeV6Adapter.get_recent_queries()` delegates filtering and pagination directly to Pi-hole v6's `GET /api/queries` instead of pulling full query buffers into FastAPI memory:
+
+- **Filters forwarded:** `length` (`limit`), `start` (`offset`), `domain`, `status`, `client_ip`, `from` (`from_ts`), `until` (`until_ts`), and `cursor`.
+- **Timezone safety:** `from_ts` and `until_ts` must be **timezone-aware** Python `datetime` values (such as UTC or an explicit offset like `+05:30`). The adapter converts them to UTC Unix epoch timestamps and explicitly rejects naive `datetime` values (`ValueError`) so local server time is never silently mistaken for UTC.
+- **Metadata safety:** Returned `DNSQueryPage` preserves `queries`, `total_records`, and `filtered_records`, and safely parses optional `cursor` and UTC `earliest_timestamp` values (tolerating absent or malformed fields cleanly).

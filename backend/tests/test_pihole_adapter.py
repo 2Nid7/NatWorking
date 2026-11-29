@@ -14,6 +14,7 @@ Covers all 10 core integration scenarios:
 10. Pi-hole unavailable scenarios
 """
 
+from datetime import datetime, timedelta, timezone
 import json
 import httpx
 import pytest
@@ -328,3 +329,250 @@ async def test_pihole_adapter_raises_connection_error_on_network_failure() -> No
         assert await adapter.is_reachable() is False
     finally:
         await adapter.close()
+
+
+async def test_pihole_adapter_queries_forwards_client_ip_time_range_cursor_and_offset() -> None:
+    """Adapter forwards client_ip, UTC-normalized from/until, cursor, length, and start."""
+    captured_params = {}
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    from_local = datetime(2026, 11, 29, 15, 30, 0, tzinfo=ist_tz)  # 10:00:00 UTC
+    until_local = datetime(2026, 11, 29, 16, 30, 0, 500000, tzinfo=ist_tz)  # 11:00:00.5 UTC
+
+    expected_from = int(datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+    expected_until = datetime(2026, 11, 29, 11, 0, 0, 500000, tzinfo=timezone.utc).timestamp()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "s1", "csrf": "c1"}},
+            )
+        if request.url.path == "/api/queries" and request.method == "GET":
+            captured_params.update(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "recordsTotal": 500,
+                    "recordsFiltered": 12,
+                    "cursor": 145,
+                    "earliest_timestamp": 1795797185.25,
+                    "queries": [
+                        {
+                            "id": 146,
+                            "time": 1795950000.5,
+                            "type": "AAAA",
+                            "status": "GRAVITY",
+                            "domain": "tracker.example.net",
+                            "client": {"ip": "2001:db8::42", "name": "phone.lan"},
+                            "reply": {"type": "IP"},
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        page = await adapter.get_recent_queries(
+            limit=25,
+            offset=50,
+            domain="tracker.example.net",
+            status="GRAVITY",
+            client_ip=" 2001:db8::42 ",
+            from_ts=from_local,
+            until_ts=until_local,
+            cursor=140,
+        )
+    finally:
+        await adapter.close()
+
+    assert captured_params["length"] == "25"
+    assert captured_params["start"] == "50"
+    assert captured_params["domain"] == "tracker.example.net"
+    assert captured_params["status"] == "GRAVITY"
+    assert captured_params["client_ip"] == "2001:db8::42"
+    assert captured_params["from"] == str(expected_from)
+    assert float(captured_params["until"]) == pytest.approx(expected_until)
+    assert captured_params["cursor"] == "140"
+
+    assert page.total_records == 500
+    assert page.filtered_records == 12
+    assert page.cursor == 145
+    assert page.earliest_timestamp == datetime.fromtimestamp(
+        1795797185.25, tz=timezone.utc
+    )
+    assert len(page.queries) == 1
+    assert page.queries[0].query_id == 146
+    assert page.queries[0].client_ip == "2001:db8::42"
+    assert page.queries[0].timestamp == datetime.fromtimestamp(
+        1795950000.5, tz=timezone.utc
+    )
+
+
+async def test_pihole_adapter_queries_rejects_naive_or_inverted_datetimes() -> None:
+    """Naive datetimes and inverted bounds are rejected before sending any HTTP request."""
+    http_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal http_called
+        http_called = True
+        return httpx.Response(500)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    aware_now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    naive_dt = datetime(2026, 11, 29, 12, 0, 0)
+
+    try:
+        with pytest.raises(ValueError, match="from_ts must be timezone-aware"):
+            await adapter.get_recent_queries(from_ts=naive_dt)
+
+        with pytest.raises(ValueError, match="until_ts must be timezone-aware"):
+            await adapter.get_recent_queries(until_ts=naive_dt)
+
+        with pytest.raises(ValueError, match="from_ts must be earlier than or equal"):
+            await adapter.get_recent_queries(
+                from_ts=aware_now,
+                until_ts=aware_now - timedelta(minutes=5),
+            )
+    finally:
+        await adapter.close()
+
+    assert http_called is False
+
+
+async def test_pihole_adapter_queries_handles_missing_and_malformed_metadata() -> None:
+    """Malformed timestamps, booleans, and missing metadata fields never crash query parsing."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "s1", "csrf": "c1"}},
+            )
+        if request.url.path == "/api/queries" and request.method == "GET":
+            assert "client_ip" not in request.url.params
+            assert "cursor" not in request.url.params
+            return httpx.Response(
+                200,
+                json={
+                    "recordsTotal": None,
+                    "recordsFiltered": "not-an-int",
+                    "cursor": True,
+                    "earliest_timestamp": "bad-epoch",
+                    "queries": [
+                        {
+                            "id": "bad-id",
+                            "time": "not-a-timestamp",
+                            "type": "A",
+                            "status": "FORWARDED",
+                            "domain": "badtime.example",
+                        },
+                        {
+                            "id": 77,
+                            "time": True,
+                            "type": "A",
+                            "status": "CACHE",
+                            "domain": "booltime.example",
+                        },
+                        {
+                            "id": 78,
+                            "time": 1e30,
+                            "type": "A",
+                            "status": "CACHE",
+                            "domain": "overflow.example",
+                        },
+                    ],
+                },
+            )
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        # Also checks blank whitespace client_ip is omitted cleanly
+        page = await adapter.get_recent_queries(client_ip="   ")
+    finally:
+        await adapter.close()
+
+    assert page.cursor is None
+    assert page.earliest_timestamp is None
+    assert page.total_records == 3
+    assert page.filtered_records == 3
+    assert [q.timestamp for q in page.queries] == [None, None, None]
+    assert [q.query_id for q in page.queries] == [None, 77, 78]
+
+
+async def test_pihole_adapter_queries_legacy_caller_signature_compatible() -> None:
+    """Legacy positional/keyword callers keep working with defaults for new fields."""
+    captured_params = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "s1", "csrf": "c1"}},
+            )
+        if request.url.path == "/api/queries" and request.method == "GET":
+            captured_params.update(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "recordsTotal": 1,
+                    "recordsFiltered": 1,
+                    "queries": [
+                        {
+                            "id": 1,
+                            "time": 1795883588,
+                            "type": "A",
+                            "status": "FORWARDED",
+                            "domain": "legacy.example",
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        page = await adapter.get_recent_queries(15, 30, "legacy.example", "FORWARDED")
+    finally:
+        await adapter.close()
+
+    assert captured_params == {
+        "length": "15",
+        "start": "30",
+        "domain": "legacy.example",
+        "status": "FORWARDED",
+    }
+    assert page.cursor is None
+    assert page.earliest_timestamp is None
+    assert page.total_records == 1
+    assert page.filtered_records == 1
+    assert page.queries[0].timestamp == datetime.fromtimestamp(
+        1795883588, tz=timezone.utc
+    )

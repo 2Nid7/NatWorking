@@ -94,6 +94,25 @@ Response (`201 Created`):
 
 ---
 
+## Pi-hole v6 Adapter Query Capabilities (`PiholeV6Adapter.get_recent_queries`)
+
+> Note: The REST endpoint `GET /api/v1/dns/queries` currently exposes `limit`, `offset`, `domain`, and `status`. Beneath it, `DNSProvider.get_recent_queries` / `PiholeV6Adapter` (Step 9.5.1) supports server-side filtering and cursor metadata directly against Pi-hole's `GET /api/queries` for device activity attribution:
+
+| Adapter Argument | Forwarded Pi-hole Param | Notes |
+| :--- | :--- | :--- |
+| `limit` | `length` | Maximum query entries requested (default `50`). |
+| `offset` | `start` | Offset-based row index (default `0`). |
+| `domain` | `domain` | Optional exact/filtered domain query parameter. |
+| `status` | `status` | Optional Pi-hole status filter (e.g., `FORWARDED`, `GRAVITY`). |
+| `client_ip` | `client_ip` | Optional client IPv4/IPv6 filter (whitespace trimmed). |
+| `from_ts` | `from` | Optional inclusive start time; must be timezone-aware (normalized to UTC Unix seconds; naive `datetime` raises `ValueError`). |
+| `until_ts` | `until` | Optional inclusive end time; must be timezone-aware (normalized to UTC Unix seconds; naive `datetime` raises `ValueError`). |
+| `cursor` | `cursor` | Optional integer cursor ID for stable pagination. |
+
+`DNSQueryPage` returns `queries`, `total_records`, `filtered_records`, plus optional `cursor` (`Optional[int]`) and `earliest_timestamp` (`Optional[datetime]` in UTC).
+
+---
+
 ## Error Responses
 
 - `401 Unauthorized` — Missing, expired, or invalid JWT access token.

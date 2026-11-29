@@ -50,11 +50,18 @@ class DNSQueryRecord:
 
 @dataclass(frozen=True)
 class DNSQueryPage:
-    """Paginated collection of DNS query records."""
+    """Paginated collection of DNS query records and pagination metadata."""
 
+    # Ordered list of normalized query entries for the requested page.
     queries: List[DNSQueryRecord]
+    # Total DNS queries stored within Pi-hole's active query window.
     total_records: int
+    # Total DNS queries matching the applied server-side filters.
     filtered_records: int
+    # Optional Pi-hole cursor identifier returned for cursor-based pagination.
+    cursor: Optional[int] = None
+    # Oldest UTC timestamp currently available in Pi-hole's query buffer.
+    earliest_timestamp: Optional[datetime] = None
 
 
 @dataclass(frozen=True)
@@ -100,8 +107,24 @@ class DNSProvider(ABC):
         offset: int = 0,
         domain: Optional[str] = None,
         status: Optional[str] = None,
+        client_ip: Optional[str] = None,
+        from_ts: Optional[datetime] = None,
+        until_ts: Optional[datetime] = None,
+        cursor: Optional[int] = None,
     ) -> DNSQueryPage:
-        """Retrieve paginated recent DNS queries with optional filters."""
+        """
+        Retrieve paginated recent DNS queries with optional server-side filters.
+
+        Args:
+            limit: Maximum number of records to return.
+            offset: Offset (`start`) for offset-based pagination.
+            domain: Optional queried domain filter.
+            status: Optional Pi-hole status filter (e.g., `FORWARDED`, `GRAVITY`).
+            client_ip: Optional client IPv4 or IPv6 filter.
+            from_ts: Optional inclusive start time (timezone-aware datetime).
+            until_ts: Optional inclusive end time (timezone-aware datetime).
+            cursor: Optional query cursor ID for stable pagination.
+        """
         raise NotImplementedError
 
     @abstractmethod
