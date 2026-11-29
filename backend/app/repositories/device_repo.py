@@ -7,11 +7,13 @@ boundaries) can combine device mutations and audit logs atomically.
 """
 
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 import uuid
 from sqlalchemy import String, cast, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 
+from app.core.network_validators import normalize_and_validate_ip
 from app.models.device import Device
 from app.models.device_ip import DeviceIP
 
@@ -154,6 +156,40 @@ class DeviceRepository:
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def get_ip_associations_for_ips(
+        self, ip_addresses: Sequence[str]
+    ) -> List[DeviceIP]:
+        """
+        Batch-load all active and historical `DeviceIP` rows for a list of IPs.
+
+        Normalizes and deduplicates IPv4/IPv6 addresses first, then issues a
+        single SQL `JOIN` query (`joinedload(DeviceIP.device)`) so callers can
+        resolve parent device metadata without N+1 queries.
+        """
+        # Return immediately without touching PostgreSQL when no IPs were requested.
+        if not ip_addresses:
+            return []
+
+        # Validate, normalize (e.g., IPv6 compression), and preserve unique ordering.
+        normalized_unique_ips = list(
+            dict.fromkeys(
+                normalize_and_validate_ip(raw_ip)[0] for raw_ip in ip_addresses
+            )
+        )
+        if not normalized_unique_ips:
+            return []
+
+        # Query both active and inactive rows in one SQL JOIN with Device metadata.
+        stmt = (
+            select(DeviceIP)
+            .options(joinedload(DeviceIP.device))
+            .where(DeviceIP.ip_address.in_(normalized_unique_ips))
+            .order_by(DeviceIP.first_seen_at.desc(), DeviceIP.id.asc())
+        )
+        result = await self._session.execute(stmt)
+        # Call `.unique()` per SQLAlchemy joinedload rules to guarantee zero duplicates.
+        return list(result.unique().scalars().all())
+
     async def get_active_ip_record(self, ip_address: str) -> Optional[DeviceIP]:
         """Look up whether an IP address is currently active on any device."""
         stmt = select(DeviceIP).where(
@@ -226,14 +262,32 @@ class DeviceRepository:
         ip_record: DeviceIP,
     ) -> DeviceIP:
         """
-        Mark an active IP association inactive and flush while preserving history.
+        Mark an active IP association inactive and close its ownership interval cleanly.
+
+        Preserves the historical `DeviceIP` row while setting `expires_at` to
+        the current UTC time if `expires_at` is NULL or later than `now`, never
+        extending an expiry timestamp that already lies in the past.
         """
+        # Capture one consistent UTC timestamp for deactivation metadata.
         now = _utc_now()
+        # Deactivate the association and clear primary flag while keeping the row.
         ip_record.is_active = False
         ip_record.is_primary = False
         ip_record.last_seen_at = now
+
+        # Close open-ended or future leases at `now`; never extend past expirations.
         if ip_record.expires_at is None:
             ip_record.expires_at = now
+        else:
+            existing_expiry = (
+                ip_record.expires_at.astimezone(timezone.utc)
+                if ip_record.expires_at.tzinfo is not None
+                else ip_record.expires_at.replace(tzinfo=timezone.utc)
+            )
+            if existing_expiry > now:
+                ip_record.expires_at = now
+
+        # Record update timestamp on parent device and flush within caller transaction.
         device.updated_at = now
 
         await self._session.flush()

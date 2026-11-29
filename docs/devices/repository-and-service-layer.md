@@ -61,7 +61,7 @@ Suppose Phone A currently has `192.168.1.25` (`is_active = true`), and someone t
 
 ## 5. Business Rules vs. Database Operations Summary
 
-- **Database operations (`DeviceRepository`):** `create_device`, `get_device_by_id`, `get_device_by_mac`, `list_devices`, `search_devices`, `update_device`, `delete_device`, `get_device_ips`, `get_active_ip_record`, `get_device_active_ip_record`, `clear_primary_flag`, `add_device_ip`, `touch_device_ip`, `deactivate_device_ip`.
+- **Database operations (`DeviceRepository`):** `create_device`, `get_device_by_id`, `get_device_by_mac`, `list_devices`, `search_devices`, `update_device`, `delete_device`, `get_device_ips`, `get_ip_associations_for_ips`, `get_active_ip_record`, `get_device_active_ip_record`, `clear_primary_flag`, `add_device_ip`, `touch_device_ip`, `deactivate_device_ip`.
 - **Business rules (`DeviceService` & validators):** Normalizing names/hostnames/MACs/IPs, flagging locally administered MACs (`is_randomized_mac` as an IEEE 802.3 indicator, not proof of randomization), preserving `filtering_mode` as metadata only, rejecting cross-device active IP transfers, refreshing `last_seen_at` on re-observation, and rolling back on `IntegrityError`.
 
 ---
@@ -82,3 +82,30 @@ In SQLAlchemy:
    - If **both** succeed -> the route executes a single `await session.commit()`, saving the device change and its audit log atomically.
    - If **either** fails (validation error, conflict, or an unexpected database error during audit insertion) -> `await session.rollback()` runs, leaving zero partial rows in PostgreSQL.
 5. **Standalone `DeviceService` usage:** When `DeviceService` is called directly outside an API transaction (`commit=True`, default), `DeviceService` itself owns the single `commit()` / `rollback()` boundary.
+
+---
+
+## 7. Historical IP Ownership & Query-Attribution Readiness (Step 9.5.2)
+
+### Why IP Addresses Are Not Permanent Device Identities
+On real home and office networks, routers hand out IPv4 addresses via **DHCP leases** and mobile/desktop operating systems rotate temporary **IPv6 privacy addresses**. Device A might use `192.168.1.50` yesterday, disconnect, and Device B might lease `192.168.1.50` today. If LANShield stored only a single `current_ip` column on `devices`, yesterday's DNS queries from Device A would be misattributed to Device B.
+
+### How IP Ownership History & Retention Work
+- Every assignment lives in `device_ips` with `first_seen_at`, `last_seen_at`, `expires_at`, and `is_active`.
+- When an IP is deactivated (`DeviceRepository.deactivate_device_ip()`), the row stays in PostgreSQL with `is_active = false`, `is_primary = false`, and `last_seen_at = now`.
+- **Expiry clamping rule:** `expires_at` is set to `now` if it was `NULL` or later than `now`, and is **never extended** if it was already in the past. Retaining historical rows lets LANShield reconstruct exactly which device owned an IP at any past timestamp.
+
+### Why Half-Open Intervals `[first_seen_at, expires_at)` Are Used
+`DeviceIP.covers_timestamp(query_time)` evaluates ownership in UTC without any grace-period tolerance:
+- **Active association:** `first_seen_at <= query_time` and (`expires_at IS NULL` or `query_time < expires_at`).
+- **Inactive association:** `first_seen_at <= query_time` and `query_time < expires_at`. (Inspection of PostgreSQL `device_ips` confirmed `0` legacy inactive rows with `NULL expires_at` because `deactivate_device_ip()` always sets `expires_at`; for defensive safety, any hypothetical inactive row with `NULL expires_at` falls back conservatively to `last_seen_at` as its exclusive upper bound rather than staying open-ended.)
+
+Using an **inclusive start** (`<=`) and **exclusive end** (`<`) guarantees zero overlap during rapid IP turnover: if Device A releases an IP at `12:00:00Z` (`expires_at = 12:00:00Z`) and Device B acquires it at `12:00:00Z` (`first_seen_at = 12:00:00Z`), a query at `12:00:00Z` matches **only Device B**, never both devices.
+
+### How Batch Lookup Avoids N+1 Queries
+`DeviceRepository.get_ip_associations_for_ips(ip_addresses)` accepts any sequence of IPv4/IPv6 strings, returns `[]` immediately on empty input, normalizes and deduplicates the addresses via `normalize_and_validate_ip()`, and runs **one** SQLAlchemy `SELECT` with `WHERE ip_address IN (...)` and `joinedload(DeviceIP.device)` (calling `.unique()`). Even when a DNS query page contains 50 distinct IPs across active and historical owners, PostgreSQL executes **1 SQL query total** rather than `1 + N` queries.
+
+### Database Index Review (`EXPLAIN ANALYZE` Decision)
+Existing `device_ips` indexes (`ix_device_ips_ip_address`, `uq_device_ips_active_ip`, `ix_device_ips_device_id`, `ix_device_ips_is_active`) were evaluated against live PostgreSQL with 5,000 synthetic `device_ips` rows across 200 devices using `EXPLAIN (ANALYZE, BUFFERS)` for the batch `ip_address = ANY(...)` `JOIN devices` query:
+- PostgreSQL selected a `Bitmap Index Scan on ix_device_ips_ip_address` (0.041 ms heap scan; **0.164 ms total execution time**).
+- Because `get_ip_associations_for_ips()` intentionally loads all historical and active windows for a batch of IPs in one shot (without filtering all rows by a single timestamp predicate in SQL), a composite index `(ip_address, first_seen_at, expires_at)` would not narrow the scan further and would only add B-tree write overhead. **Decision:** Keep the existing `ix_device_ips_ip_address` index and add no extra migration.

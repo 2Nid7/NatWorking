@@ -34,6 +34,19 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _require_aware_utc(value: datetime, field_name: str) -> datetime:
+    """Validate a timezone-aware datetime and normalize it to UTC."""
+    # Reject naive datetimes so local server clocks are never treated as UTC.
+    if not isinstance(value, datetime):
+        raise ValueError(f"{field_name} must be a datetime instance.")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(
+            f"{field_name} must be timezone-aware (UTC or explicit offset)."
+        )
+    # Normalize any non-UTC offset cleanly into UTC for safe comparisons.
+    return value.astimezone(timezone.utc)
+
+
 class DeviceIP(Base):
     """
     Tracks current and historical IPv4/IPv6 addresses belonging to a `Device`.
@@ -118,3 +131,44 @@ class DeviceIP(Base):
         if raw not in _VALID_SOURCES:
             raise ValueError(f"Unsupported IP source: {value!r}")
         return raw
+
+    def covers_timestamp(self, query_time: datetime) -> bool:
+        """
+        Determine whether this IP association owned the IP at `query_time`.
+
+        Uses a strict half-open interval `[first_seen_at, expires_at)`:
+        - Start (`first_seen_at`) is inclusive (`first_seen_at <= query_time`).
+        - End (`expires_at`) is exclusive (`query_time < expires_at`) so IP
+          handoffs from Device A to Device B at the same instant never overlap.
+        - Active records with `expires_at=None` are open-ended (`first_seen_at <= query_time`).
+        - Any legacy inactive record with `expires_at=None` falls back conservatively
+          to `last_seen_at` as its exclusive upper bound (never open-ended).
+        - Zero grace-period tolerance is applied; comparisons use UTC.
+        """
+        # Enforce timezone-aware comparison for the query timestamp.
+        target_utc = _require_aware_utc(query_time, "query_time")
+        # Normalize stored interval start bound to UTC.
+        start_utc = _require_aware_utc(self.first_seen_at, "first_seen_at")
+
+        # Reject queries earlier than when this association started (no grace period).
+        if target_utc < start_utc:
+            return False
+
+        # Active associations with no expiry remain valid for any timestamp >= first_seen_at.
+        if self.is_active:
+            if self.expires_at is None:
+                return True
+            end_utc = _require_aware_utc(self.expires_at, "expires_at")
+            return target_utc < end_utc
+
+        # Historical inactive associations normally carry expires_at from deactivation;
+        # fall back to last_seen_at only if a legacy inactive row has NULL expires_at.
+        effective_end = (
+            self.expires_at if self.expires_at is not None else self.last_seen_at
+        )
+        if effective_end is None:
+            return False
+
+        # Normalize the effective upper bound and enforce exclusive `<` semantics.
+        end_utc = _require_aware_utc(effective_end, "expires_at")
+        return target_utc < end_utc
