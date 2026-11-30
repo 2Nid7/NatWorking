@@ -7,6 +7,7 @@ boundary so the device/IP mutation and its PostgreSQL `audit_logs` record
 commit together—or roll back together if either operation fails.
 """
 
+from datetime import datetime
 import logging
 from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
 import uuid
@@ -14,7 +15,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
+from app.api.v1.dns import _map_pihole_error, get_dns_provider
 from app.db.session import get_db_session
+from app.integrations.pihole.base import DNSProvider
+from app.integrations.pihole.exceptions import PiholeError
 from app.models.enums import DeviceStatus, DeviceType
 from app.models.user import User
 from app.repositories.audit_repo import record_audit_log
@@ -27,6 +31,11 @@ from app.schemas.device import (
     DeviceResponse,
     DeviceUpdateInput,
 )
+from app.schemas.device_activity import (
+    DeviceDNSQueryListResponse,
+    DeviceDNSStatsResponse,
+)
+from app.services.device_activity_service import DeviceActivityService
 from app.services.device_exceptions import (
     DeviceNotFoundError,
     DeviceServiceError,
@@ -46,6 +55,15 @@ def get_device_service(
 ) -> DeviceService:
     """FastAPI dependency constructing `DeviceService` bound to the current session."""
     return DeviceService(session=session)
+
+
+def get_device_activity_service(
+    session: AsyncSession = Depends(get_db_session),
+    provider: DNSProvider = Depends(get_dns_provider),
+) -> DeviceActivityService:
+    """FastAPI dependency constructing `DeviceActivityService` for activity reads."""
+    # Inject both database session and configured DNS provider cleanly for test overrides.
+    return DeviceActivityService(session=session, provider=provider)
 
 
 def _map_device_error(exc: DeviceServiceError) -> HTTPException:
@@ -331,3 +349,84 @@ async def deactivate_device_ip(
         target_id_fn=lambda _ip: str(device_id),
         details_fn=lambda deactivated: {"ip_address": deactivated.ip_address},
     )
+
+
+@router.get(
+    "/{device_id}/queries",
+    response_model=DeviceDNSQueryListResponse,
+    summary="List attributed DNS queries for a specific device",
+)
+async def get_device_dns_queries(
+    device_id: uuid.UUID,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    from_ts: Optional[datetime] = Query(default=None),
+    until_ts: Optional[datetime] = Query(default=None),
+    domain: Optional[str] = Query(default=None, max_length=253),
+    query_status: Optional[str] = Query(default=None, alias="status", max_length=40),
+    _admin: User = Depends(require_admin),
+    activity_service: DeviceActivityService = Depends(get_device_activity_service),
+) -> DeviceDNSQueryListResponse:
+    """
+    Retrieve globally merged, bounded DNS queries attributed to `device_id`.
+
+    Delegates historical ownership filtering, cursor-pinned Pi-hole pagination,
+    and truncation metadata directly to `DeviceActivityService`. Read-only GET
+    endpoints do not write `audit_logs`.
+    """
+    try:
+        return await activity_service.get_device_queries(
+            device_id=device_id,
+            limit=limit,
+            offset=offset,
+            from_ts=from_ts,
+            until_ts=until_ts,
+            domain=domain,
+            status=query_status,
+        )
+    except DeviceServiceError as exc:
+        raise _map_device_error(exc) from exc
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+    except Exception as exc:
+        # Log full traceback server-side while returning a sanitized 500 to callers.
+        logger.exception("Failed to fetch DNS queries for device '%s'.", device_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to retrieve device DNS queries due to an internal error.",
+        ) from exc
+
+
+@router.get(
+    "/{device_id}/stats",
+    response_model=DeviceDNSStatsResponse,
+    summary="Get bounded DNS query statistics for a specific device",
+)
+async def get_device_dns_stats(
+    device_id: uuid.UUID,
+    window_hours: int = Query(default=24, ge=1, le=168),
+    _admin: User = Depends(require_admin),
+    activity_service: DeviceActivityService = Depends(get_device_activity_service),
+) -> DeviceDNSStatsResponse:
+    """
+    Compute retention-window DNS statistics for `device_id`.
+
+    Exposes blocked/allowed/other counts, unique domains, block rate, and
+    bounded-scan truncation metadata without logging audit rows for reads.
+    """
+    try:
+        return await activity_service.get_device_stats(
+            device_id=device_id,
+            window_hours=window_hours,
+        )
+    except DeviceServiceError as exc:
+        raise _map_device_error(exc) from exc
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+    except Exception as exc:
+        # Never expose raw exception messages or internal stack details in HTTP responses.
+        logger.exception("Failed to fetch DNS statistics for device '%s'.", device_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to retrieve device DNS statistics due to an internal error.",
+        ) from exc

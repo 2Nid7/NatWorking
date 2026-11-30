@@ -8,13 +8,13 @@ block/allow domain rules while committing PostgreSQL audit logs safely.
 """
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
 from app.db.session import get_db_session
-from app.integrations.pihole.base import DNSProvider
+from app.integrations.pihole.base import DNSProvider, DNSQueryRecord
 from app.integrations.pihole.client import pihole_adapter
 from app.integrations.pihole.exceptions import (
     PiholeAuthError,
@@ -24,6 +24,7 @@ from app.integrations.pihole.exceptions import (
 from app.models.user import User
 from app.repositories.audit_repo import record_audit_log
 from app.schemas.dns import (
+    DNSAttributedQueryListResponse,
     DNSDisableRequest,
     DNSHealthResponse,
     DNSQueryListResponse,
@@ -36,6 +37,8 @@ from app.schemas.dns import (
     GravityRefreshResponse,
     validate_domain_value,
 )
+from app.services.device_activity_service import DeviceActivityService
+from app.services.device_exceptions import DeviceServiceError, DeviceValidationError
 from app.services.dns_service import DNSService
 
 logger = logging.getLogger(__name__)
@@ -50,6 +53,14 @@ def get_dns_provider() -> DNSProvider:
 def get_dns_service(provider: DNSProvider = Depends(get_dns_provider)) -> DNSService:
     """FastAPI dependency constructing `DNSService` with the active provider."""
     return DNSService(provider=provider)
+
+
+def get_dns_activity_service(
+    session: AsyncSession = Depends(get_db_session),
+    provider: DNSProvider = Depends(get_dns_provider),
+) -> DeviceActivityService:
+    """FastAPI dependency providing `DeviceActivityService` for optional query attribution."""
+    return DeviceActivityService(session=session, provider=provider)
 
 
 def _map_pihole_error(exc: PiholeError) -> HTTPException:
@@ -156,7 +167,7 @@ async def get_dns_stats(
 
 @router.get(
     "/queries",
-    response_model=DNSQueryListResponse,
+    response_model=Union[DNSAttributedQueryListResponse, DNSQueryListResponse],
     summary="List recent DNS queries from Pi-hole",
 )
 async def list_dns_queries(
@@ -164,12 +175,19 @@ async def list_dns_queries(
     offset: int = Query(default=0, ge=0),
     domain: Optional[str] = Query(default=None, max_length=253),
     query_status: Optional[str] = Query(default=None, alias="status", max_length=40),
+    include_attribution: bool = Query(default=False),
     _admin: User = Depends(require_admin),
     service: DNSService = Depends(get_dns_service),
-) -> DNSQueryListResponse:
-    """Retrieve paginated recent DNS queries with optional domain/status filters."""
+    activity_service: DeviceActivityService = Depends(get_dns_activity_service),
+) -> Union[DNSAttributedQueryListResponse, DNSQueryListResponse]:
+    """
+    Retrieve paginated recent DNS queries with optional domain/status filters.
+
+    Preserves exact legacy `DNSQueryListResponse` shape when `include_attribution=false`
+    (default), and enriches queries via `DeviceActivityService` when `true`.
+    """
     try:
-        return await service.get_recent_queries(
+        raw_page = await service.get_recent_queries(
             limit=limit,
             offset=offset,
             domain=domain,
@@ -177,6 +195,52 @@ async def list_dns_queries(
         )
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
+
+    # Fast backward-compatible path: touch neither PostgreSQL nor attribution fields.
+    if not include_attribution:
+        return raw_page
+
+    # Convert DNSService entry DTOs back into DNSQueryRecord items for batch attribution.
+    records = [
+        DNSQueryRecord(
+            query_id=item.query_id,
+            timestamp=item.timestamp,
+            domain=item.domain,
+            query_type=item.query_type,
+            status=item.status,
+            client_ip=item.client_ip,
+            client_name=item.client_name,
+            reply_type=item.reply_type,
+        )
+        for item in raw_page.queries
+    ]
+    try:
+        attributed = await activity_service.attribute_queries(records)
+    except DeviceValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except DeviceServiceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        # Sanitize unexpected errors during attribution so internals never leak.
+        logger.exception("Failed to attribute global DNS queries.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to enrich DNS queries with device attribution.",
+        ) from exc
+
+    return DNSAttributedQueryListResponse(
+        queries=attributed,
+        total_records=raw_page.total_records,
+        filtered_records=raw_page.filtered_records,
+        limit=raw_page.limit,
+        offset=raw_page.offset,
+    )
 
 
 @router.post(

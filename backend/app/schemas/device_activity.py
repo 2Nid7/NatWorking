@@ -50,6 +50,10 @@ class AttributedDNSQuery(BaseModel):
     candidate_device_ids: List[uuid.UUID] = Field(default_factory=list)
 
 
+# Public REST alias matching naming conventions in API route handlers and docs.
+DeviceDNSQueryResponse = AttributedDNSQuery
+
+
 class DeviceDNSQueryListResponse(BaseModel):
     """
     Bounded, globally merged paginated DNS queries for a single registered device.

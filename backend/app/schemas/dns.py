@@ -7,6 +7,8 @@ import re
 from typing import List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
+from app.schemas.device_activity import AttributedDNSQuery
+
 # Strict hostname/domain validation pattern (rejects whitespace, slashes, and control chars)
 _DOMAIN_PATTERN = re.compile(
     r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$"
@@ -103,6 +105,18 @@ class DNSQueryListResponse(BaseModel):
     """Paginated response wrapper for `GET /api/v1/dns/queries`."""
 
     queries: List[DNSQueryEntryResponse]
+    total_records: int
+    filtered_records: int
+    limit: int
+    offset: int
+
+
+class DNSAttributedQueryListResponse(BaseModel):
+    """
+    Paginated DNS query response enriched with device attribution (`include_attribution=true`).
+    """
+
+    queries: List[AttributedDNSQuery]
     total_records: int
     filtered_records: int
     limit: int
