@@ -11,23 +11,35 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 import math
-from typing import Any, Dict, List, Literal, Optional, Union
+import re
+from typing import Any, Dict, List, Literal, Optional, Sequence, Union
+from urllib.parse import quote, urlparse
 import httpx
 
 from app.core.config import settings
+from app.core.network_validators import (
+    normalize_and_validate_hostname,
+    normalize_and_validate_ip,
+    normalize_and_validate_mac,
+)
 from app.integrations.pihole.base import (
+    _UNSET,
     DNSBlockingState,
     DNSDomainRule,
     DNSProvider,
     DNSQueryPage,
     DNSQueryRecord,
     DNSSummaryStats,
+    PiholeClient,
+    PiholeFilterList,
+    PiholeGroup,
 )
 from app.integrations.pihole.exceptions import (
     PiholeAuthError,
     PiholeConnectionError,
     PiholeError,
 )
+from app.schemas.dns import validate_domain_value
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +142,196 @@ def _parse_non_negative_int(raw_value: Any, default: int) -> int:
     if parsed is None or parsed < 0:
         return default
     return parsed
+
+
+# Safe group-name pattern (allows letters, digits, spaces, '.', '_', '-'; rejects slashes/control chars).
+_GROUP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$")
+# Standard Linux network interface pattern (max 15 chars, e.g., eth0, wlan0, br-lan).
+_INTERFACE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,15}$")
+
+
+def _encode_path_segment(value: str) -> str:
+    """Percent-encode a validated identifier safely for Pi-hole REST URL paths."""
+    return quote(value, safe="")
+
+
+def _validate_group_name(name: str) -> str:
+    """Validate and trim a non-empty Pi-hole group name safe for URL paths."""
+    if not isinstance(name, str):
+        raise ValueError("Group name must be a string.")
+    cleaned = name.strip()
+    if not cleaned or ".." in cleaned or not _GROUP_NAME_PATTERN.match(cleaned):
+        raise ValueError(
+            "Invalid Pi-hole group name. Use 1-64 safe characters without slashes or '..'."
+        )
+    return cleaned
+
+
+def _validate_group_ids(
+    group_ids: Optional[Sequence[int]],
+    default: Optional[List[int]] = None,
+) -> List[int]:
+    """
+    Validate group IDs (`>= 0`, allowing built-in group ID 0) without altering explicit `[]`.
+
+    - When `group_ids is None`, returns `list(default)` (or `[]`).
+    - When `group_ids == []`, preserves `[]` explicitly (never substitutes `[0]`).
+    """
+    if group_ids is None:
+        return list(default) if default is not None else []
+
+    if isinstance(group_ids, (str, bytes)):
+        raise ValueError("group_ids must be a sequence of integer group IDs.")
+
+    seen: Dict[int, None] = {}
+    for raw_gid in group_ids:
+        # Exclude booleans explicitly because bool inherits from int in Python.
+        if isinstance(raw_gid, bool) or not isinstance(raw_gid, int) or raw_gid < 0:
+            raise ValueError(
+                f"Invalid Pi-hole group ID: {raw_gid!r}. Expected integer >= 0."
+            )
+        seen.setdefault(raw_gid, None)
+    return list(seen.keys())
+
+
+def _validate_client_identifier(client: str) -> str:
+    """
+    Validate a Pi-hole client identifier across IPv4, IPv6, MAC, hostname, or interface formats.
+    """
+    if not isinstance(client, str):
+        raise ValueError("Client identifier must be a string.")
+    cleaned = client.strip()
+    if not cleaned:
+        raise ValueError("Client identifier cannot be empty.")
+    # Reject path-unsafe, '..', whitespace, or control characters before format matching.
+    if (
+        ".." in cleaned
+        or any(ch in cleaned for ch in ("/", "\\", "?", "#", "%"))
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+    ):
+        raise ValueError(f"Invalid characters in client identifier: {client!r}")
+
+    # 1. Try IPv4/IPv6 first so canonical compressed IPv6 normalization applies.
+    try:
+        normalized_ip, _ = normalize_and_validate_ip(cleaned)
+        return normalized_ip
+    except ValueError:
+        pass
+
+    # 2. Try standard MAC formats (`aa:bb:cc:dd:ee:ff`, `aa-bb-...`).
+    if ":" in cleaned or "-" in cleaned:
+        try:
+            normalized_mac = normalize_and_validate_mac(cleaned)
+            if normalized_mac is not None:
+                return normalized_mac
+        except ValueError:
+            pass
+
+    # 3. Accept valid LAN hostnames or Linux interface names (`eth0`, `br-lan`).
+    if _INTERFACE_PATTERN.match(cleaned):
+        return cleaned
+    try:
+        validated_host = normalize_and_validate_hostname(cleaned)
+        if validated_host is not None:
+            return validated_host
+    except ValueError:
+        pass
+
+    raise ValueError(
+        f"Invalid Pi-hole client identifier {client!r}. Expected IPv4, IPv6, MAC, hostname, or interface."
+    )
+
+
+def _validate_list_type(list_type: str) -> Literal["allow", "block"]:
+    """Ensure filter list polarity is strictly `'allow'` or `'block'`."""
+    if list_type not in ("allow", "block"):
+        raise ValueError(f"Invalid list type {list_type!r}. Expected 'allow' or 'block'.")
+    return list_type  # type: ignore[return-value]
+
+
+def _validate_domain_type(rule_type: str) -> Literal["allow", "deny"]:
+    """Ensure domain rule polarity is strictly `'allow'` or `'deny'`."""
+    if rule_type not in ("allow", "deny"):
+        raise ValueError(f"Invalid domain rule type {rule_type!r}. Expected 'allow' or 'deny'.")
+    return rule_type  # type: ignore[return-value]
+
+
+def _validate_domain_kind(kind: str) -> Literal["exact", "regex"]:
+    """Ensure domain rule kind is strictly `'exact'` or `'regex'`."""
+    if kind not in ("exact", "regex"):
+        raise ValueError(f"Invalid domain rule kind {kind!r}. Expected 'exact' or 'regex'.")
+    return kind  # type: ignore[return-value]
+
+
+def _validate_domain_for_kind(domain: str, kind: Literal["exact", "regex"]) -> str:
+    """Validate an exact domain via `validate_domain_value` or compile-check regex rules."""
+    if not isinstance(domain, str):
+        raise ValueError("Domain rule pattern must be a string.")
+    if kind == "exact":
+        return validate_domain_value(domain)
+
+    cleaned = domain.strip()
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Regex domain pattern cannot be empty or contain control characters.")
+    try:
+        re.compile(cleaned)
+    except re.error as exc:
+        raise ValueError(f"Invalid domain regex pattern: {exc}") from exc
+    return cleaned
+
+
+def _validate_list_address(address: str) -> str:
+    """Validate an HTTP/HTTPS filter list subscription URL safely."""
+    if not isinstance(address, str):
+        raise ValueError("Filter list address must be a string.")
+    cleaned = address.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Filter list address cannot be empty or contain whitespace.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Invalid filter list URL {address!r}. Expected an http:// or https:// URL."
+        )
+    return cleaned
+
+
+def _parse_group_ids(raw_groups: Any) -> List[int]:
+    """Parse Pi-hole's integer group ID list safely while preserving empty lists."""
+    if not isinstance(raw_groups, list):
+        return []
+    parsed_ids: List[int] = []
+    for item in raw_groups:
+        gid = _parse_optional_int(item)
+        if gid is not None and gid >= 0:
+            parsed_ids.append(gid)
+    return parsed_ids
+
+
+def _parse_json_dict(response: httpx.Response, context: str) -> Dict[str, Any]:
+    """Decode an HTTP response into a JSON object, raising `PiholeError` on malformed payloads."""
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise PiholeError(f"Pi-hole {context} returned invalid JSON.") from exc
+    if not isinstance(data, dict):
+        raise PiholeError(f"Pi-hole {context} returned an unexpected response structure.")
+    return data
+
+
+def _check_processed_errors(data: Dict[str, Any], context: str) -> None:
+    """Raise `PiholeError` if Pi-hole's `processed.errors` array reports a failed mutation."""
+    processed = data.get("processed")
+    if not isinstance(processed, dict):
+        return
+    errors = processed.get("errors")
+    if isinstance(errors, list) and errors:
+        first_err = errors[0]
+        err_msg = (
+            str(first_err.get("error", "Unknown error"))
+            if isinstance(first_err, dict)
+            else str(first_err)
+        )
+        raise PiholeError(f"Pi-hole {context} failed: {err_msg}")
 
 
 class PiholeV6Adapter(DNSProvider):
@@ -458,66 +660,707 @@ class PiholeV6Adapter(DNSProvider):
 
     @staticmethod
     def _parse_domain_rule(
-        raw: Dict[str, Any], fallback_type: Literal["allow", "deny"]
+        raw: Dict[str, Any],
+        fallback_type: Literal["allow", "deny"],
+        fallback_kind: Literal["exact", "regex"] = "exact",
     ) -> DNSDomainRule:
         """Convert a Pi-hole domain JSON record into a normalized `DNSDomainRule`."""
         rule_type = raw.get("type", fallback_type)
-        kind = raw.get("kind", "exact")
+        kind = raw.get("kind", fallback_kind)
         return DNSDomainRule(
             domain=str(raw.get("domain", "")),
             rule_type="allow" if rule_type == "allow" else "deny",
             kind="regex" if kind == "regex" else "exact",
-            comment=raw.get("comment"),
+            comment=raw.get("comment") if isinstance(raw.get("comment"), str) else None,
+            enabled=bool(raw.get("enabled", True)),
+            groups=_parse_group_ids(raw.get("groups")),
+        )
+
+    @staticmethod
+    def _parse_group(raw: Dict[str, Any]) -> PiholeGroup:
+        """Convert a Pi-hole `/api/groups` JSON record into `PiholeGroup` safely."""
+        return PiholeGroup(
+            id=_parse_optional_int(raw.get("id")),
+            name=str(raw.get("name", "")),
+            comment=raw.get("comment") if isinstance(raw.get("comment"), str) else None,
+            enabled=bool(raw.get("enabled", True)),
+        )
+
+    @staticmethod
+    def _parse_client(raw: Dict[str, Any]) -> PiholeClient:
+        """Convert a Pi-hole `/api/clients` JSON record into `PiholeClient` safely."""
+        return PiholeClient(
+            id=_parse_optional_int(raw.get("id")),
+            client=str(raw.get("client", "")),
+            comment=raw.get("comment") if isinstance(raw.get("comment"), str) else None,
+            groups=_parse_group_ids(raw.get("groups")),
+            name=raw.get("name") if isinstance(raw.get("name"), str) else None,
+        )
+
+    @staticmethod
+    def _parse_filter_list(
+        raw: Dict[str, Any],
+        fallback_type: Literal["allow", "block"] = "block",
+    ) -> PiholeFilterList:
+        """Convert a Pi-hole `/api/lists` JSON record into `PiholeFilterList` safely."""
+        raw_type = raw.get("type", fallback_type)
+        resolved_type: Literal["allow", "block"] = (
+            "allow" if raw_type == "allow" else "block"
+        )
+        return PiholeFilterList(
+            id=_parse_optional_int(raw.get("id")),
+            address=str(raw.get("address", "")),
+            list_type=resolved_type,
+            comment=raw.get("comment") if isinstance(raw.get("comment"), str) else None,
+            groups=_parse_group_ids(raw.get("groups")),
             enabled=bool(raw.get("enabled", True)),
         )
 
     async def list_domain_rules(
-        self, rule_type: Literal["allow", "deny"]
+        self,
+        rule_type: Literal["allow", "deny"],
+        kind: Literal["exact", "regex"] = "exact",
+        group_id: Optional[int] = None,
     ) -> List[DNSDomainRule]:
-        """List exact allow or deny rules via `GET /api/domains/{type}/exact`."""
-        response = await self._request("GET", f"/api/domains/{rule_type}/exact")
-        data = response.json()
-        raw_domains = data.get("domains") or []
-        return [
-            self._parse_domain_rule(item, rule_type)
+        """List allow or deny rules (`exact` or `regex`), optionally filtered by group ID."""
+        validated_type = _validate_domain_type(rule_type)
+        validated_kind = _validate_domain_kind(kind)
+        if group_id is not None and (
+            isinstance(group_id, bool) or not isinstance(group_id, int) or group_id < 0
+        ):
+            raise ValueError(f"Invalid Pi-hole group ID: {group_id!r}. Expected integer >= 0.")
+
+        response = await self._request(
+            "GET", f"/api/domains/{validated_type}/{validated_kind}"
+        )
+        data = _parse_json_dict(response, f"/api/domains/{validated_type}/{validated_kind}")
+        raw_domains = data.get("domains")
+        if not isinstance(raw_domains, list):
+            return []
+
+        rules = [
+            self._parse_domain_rule(item, validated_type, validated_kind)
             for item in raw_domains
             if isinstance(item, dict)
         ]
+        if group_id is not None:
+            return [rule for rule in rules if group_id in rule.groups]
+        return rules
 
     async def add_domain_rule(
         self,
         domain: str,
         rule_type: Literal["allow", "deny"],
         comment: Optional[str] = None,
+        kind: Literal["exact", "regex"] = "exact",
+        groups: Optional[Sequence[int]] = None,
+        enabled: bool = True,
     ) -> DNSDomainRule:
-        """Add an exact allow or deny domain rule via `POST /api/domains/{type}/exact`."""
-        body: Dict[str, Any] = {"domain": domain}
-        if comment:
+        """Add an exact or regex allow/deny rule via `POST /api/domains/{type}/{kind}`."""
+        validated_type = _validate_domain_type(rule_type)
+        validated_kind = _validate_domain_kind(kind)
+        validated_domain = _validate_domain_for_kind(domain, validated_kind)
+
+        body: Dict[str, Any] = {"domain": validated_domain}
+        if comment is not None:
             body["comment"] = comment
+        # Preserve explicit group IDs (including `groups=[]`), defaulting only when supplied.
+        if groups is not None:
+            body["groups"] = _validate_group_ids(groups)
+        if not enabled:
+            body["enabled"] = False
 
         response = await self._request(
-            "POST", f"/api/domains/{rule_type}/exact", json_body=body
+            "POST",
+            f"/api/domains/{validated_type}/{validated_kind}",
+            json_body=body,
         )
-        data = response.json()
-        domains = data.get("domains") or []
-        if domains and isinstance(domains[0], dict):
-            return self._parse_domain_rule(domains[0], rule_type)
+        data = _parse_json_dict(
+            response, f"/api/domains/{validated_type}/{validated_kind}"
+        )
+        _check_processed_errors(data, f"POST /api/domains/{validated_type}/{validated_kind}")
+
+        domains = data.get("domains")
+        if isinstance(domains, list) and domains and isinstance(domains[0], dict):
+            return self._parse_domain_rule(domains[0], validated_type, validated_kind)
 
         return DNSDomainRule(
-            domain=domain,
-            rule_type=rule_type,
-            kind="exact",
+            domain=validated_domain,
+            rule_type=validated_type,
+            kind=validated_kind,
             comment=comment,
-            enabled=True,
+            enabled=bool(enabled),
+            groups=_validate_group_ids(groups) if groups is not None else [],
+        )
+
+    async def update_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        kind: Literal["exact", "regex"] = "exact",
+        groups: Optional[Sequence[int]] = None,
+        comment: Any = _UNSET,
+        enabled: Optional[bool] = None,
+        new_rule_type: Optional[Literal["allow", "deny"]] = None,
+        new_kind: Optional[Literal["exact", "regex"]] = None,
+    ) -> DNSDomainRule:
+        """
+        Update a domain rule via `PUT /api/domains/{type}/{kind}/{domain}`.
+
+        Fetches the existing rule when any field is omitted so Pi-hole's PUT
+        replacement semantics never silently discard `comment`, `groups`, or `enabled`.
+        """
+        validated_type = _validate_domain_type(rule_type)
+        validated_kind = _validate_domain_kind(kind)
+        validated_domain = _validate_domain_for_kind(domain, validated_kind)
+        encoded_domain = _encode_path_segment(validated_domain)
+
+        resolved_new_type = (
+            _validate_domain_type(new_rule_type)
+            if new_rule_type is not None
+            else validated_type
+        )
+        resolved_new_kind = (
+            _validate_domain_kind(new_kind)
+            if new_kind is not None
+            else validated_kind
+        )
+
+        # Fetch existing rule whenever any PUT-required attribute was omitted.
+        existing: Optional[DNSDomainRule] = None
+        if groups is None or comment is _UNSET or enabled is None:
+            get_resp = await self._request(
+                "GET",
+                f"/api/domains/{validated_type}/{validated_kind}/{encoded_domain}",
+                allow_404=True,
+            )
+            if get_resp.status_code == 404:
+                raise PiholeError(
+                    f"Pi-hole domain rule '{validated_domain}' ({validated_type}/{validated_kind}) was not found."
+                )
+            get_data = _parse_json_dict(
+                get_resp,
+                f"/api/domains/{validated_type}/{validated_kind}/{encoded_domain}",
+            )
+            existing_rows = get_data.get("domains")
+            if not isinstance(existing_rows, list) or not existing_rows or not isinstance(
+                existing_rows[0], dict
+            ):
+                raise PiholeError(
+                    f"Pi-hole domain rule '{validated_domain}' ({validated_type}/{validated_kind}) was not found."
+                )
+            existing = self._parse_domain_rule(
+                existing_rows[0], validated_type, validated_kind
+            )
+
+        resolved_groups = (
+            _validate_group_ids(groups)
+            if groups is not None
+            else (existing.groups if existing is not None else [])
+        )
+        resolved_comment = (
+            existing.comment if (comment is _UNSET and existing is not None) else comment
+        )
+        resolved_enabled = (
+            bool(enabled)
+            if enabled is not None
+            else (existing.enabled if existing is not None else True)
+        )
+
+        body: Dict[str, Any] = {
+            "type": resolved_new_type,
+            "kind": resolved_new_kind,
+            "comment": resolved_comment,
+            "groups": resolved_groups,
+            "enabled": resolved_enabled,
+        }
+        response = await self._request(
+            "PUT",
+            f"/api/domains/{validated_type}/{validated_kind}/{encoded_domain}",
+            json_body=body,
+        )
+        data = _parse_json_dict(
+            response, f"PUT /api/domains/{validated_type}/{validated_kind}"
+        )
+        _check_processed_errors(data, "PUT /api/domains")
+
+        domains = data.get("domains")
+        if isinstance(domains, list) and domains and isinstance(domains[0], dict):
+            return self._parse_domain_rule(
+                domains[0], resolved_new_type, resolved_new_kind
+            )
+
+        return DNSDomainRule(
+            domain=validated_domain,
+            rule_type=resolved_new_type,
+            kind=resolved_new_kind,
+            comment=resolved_comment,
+            enabled=resolved_enabled,
+            groups=resolved_groups,
         )
 
     async def remove_domain_rule(
-        self, domain: str, rule_type: Literal["allow", "deny"]
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        kind: Literal["exact", "regex"] = "exact",
     ) -> bool:
-        """Delete an exact domain rule via `DELETE /api/domains/{type}/exact/{domain}`."""
+        """Delete a domain rule via `DELETE /api/domains/{type}/{kind}/{domain}`."""
+        validated_type = _validate_domain_type(rule_type)
+        validated_kind = _validate_domain_kind(kind)
+        validated_domain = _validate_domain_for_kind(domain, validated_kind)
+        encoded_domain = _encode_path_segment(validated_domain)
+
         response = await self._request(
             "DELETE",
-            f"/api/domains/{rule_type}/exact/{domain}",
+            f"/api/domains/{validated_type}/{validated_kind}/{encoded_domain}",
+            allow_404=True,
+        )
+        return response.status_code != 404
+
+    # ------------------------------------------------------------------
+    # Group Management Methods (`/api/groups`)
+    # ------------------------------------------------------------------
+
+    async def list_groups(self) -> List[PiholeGroup]:
+        """List all Pi-hole policy groups via `GET /api/groups`."""
+        response = await self._request("GET", "/api/groups")
+        data = _parse_json_dict(response, "GET /api/groups")
+        raw_groups = data.get("groups")
+        if not isinstance(raw_groups, list):
+            return []
+        return [
+            self._parse_group(item)
+            for item in raw_groups
+            if isinstance(item, dict)
+        ]
+
+    async def get_group(self, name: str) -> Optional[PiholeGroup]:
+        """Fetch a single Pi-hole group via `GET /api/groups/{name}`, or return None."""
+        validated_name = _validate_group_name(name)
+        encoded_name = _encode_path_segment(validated_name)
+
+        response = await self._request(
+            "GET", f"/api/groups/{encoded_name}", allow_404=True
+        )
+        if response.status_code == 404:
+            return None
+
+        data = _parse_json_dict(response, f"GET /api/groups/{validated_name}")
+        raw_groups = data.get("groups")
+        if not isinstance(raw_groups, list) or not raw_groups or not isinstance(
+            raw_groups[0], dict
+        ):
+            return None
+        return self._parse_group(raw_groups[0])
+
+    async def create_group(
+        self,
+        name: str,
+        comment: Optional[str] = None,
+        enabled: bool = True,
+    ) -> PiholeGroup:
+        """Create a Pi-hole policy group via `POST /api/groups`."""
+        validated_name = _validate_group_name(name)
+        body: Dict[str, Any] = {
+            "name": validated_name,
+            "comment": comment,
+            "enabled": bool(enabled),
+        }
+        response = await self._request("POST", "/api/groups", json_body=body)
+        data = _parse_json_dict(response, "POST /api/groups")
+        _check_processed_errors(data, "POST /api/groups")
+
+        raw_groups = data.get("groups")
+        if isinstance(raw_groups, list) and raw_groups and isinstance(raw_groups[0], dict):
+            return self._parse_group(raw_groups[0])
+
+        return PiholeGroup(
+            id=None,
+            name=validated_name,
+            comment=comment,
+            enabled=bool(enabled),
+        )
+
+    async def update_group(
+        self,
+        current_name: str,
+        new_name: Optional[str] = None,
+        comment: Any = _UNSET,
+        enabled: Optional[bool] = None,
+    ) -> PiholeGroup:
+        """
+        Replace a Pi-hole group via `PUT /api/groups/{name}` while preserving
+        existing `name`, `comment`, and `enabled` values when omitted.
+        """
+        validated_current = _validate_group_name(current_name)
+        encoded_current = _encode_path_segment(validated_current)
+        validated_new_name = (
+            _validate_group_name(new_name)
+            if new_name is not None
+            else validated_current
+        )
+
+        # Fetch existing group when comment or enabled is omitted so PUT does not wipe fields.
+        existing: Optional[PiholeGroup] = None
+        if comment is _UNSET or enabled is None:
+            existing = await self.get_group(validated_current)
+            if existing is None:
+                raise PiholeError(f"Pi-hole group '{validated_current}' was not found.")
+
+        resolved_comment = (
+            existing.comment if (comment is _UNSET and existing is not None) else comment
+        )
+        resolved_enabled = (
+            bool(enabled)
+            if enabled is not None
+            else (existing.enabled if existing is not None else True)
+        )
+
+        body: Dict[str, Any] = {
+            "name": validated_new_name,
+            "comment": resolved_comment,
+            "enabled": resolved_enabled,
+        }
+        response = await self._request(
+            "PUT", f"/api/groups/{encoded_current}", json_body=body
+        )
+        data = _parse_json_dict(response, f"PUT /api/groups/{validated_current}")
+        _check_processed_errors(data, "PUT /api/groups")
+
+        raw_groups = data.get("groups")
+        if isinstance(raw_groups, list) and raw_groups and isinstance(raw_groups[0], dict):
+            return self._parse_group(raw_groups[0])
+
+        return PiholeGroup(
+            id=existing.id if existing is not None else None,
+            name=validated_new_name,
+            comment=resolved_comment,
+            enabled=resolved_enabled,
+        )
+
+    async def delete_group(self, name: str) -> bool:
+        """
+        Delete a managed Pi-hole group via `DELETE /api/groups/{name}`.
+
+        Explicitly protects the built-in `Default` group (ID 0) from deletion.
+        """
+        validated_name = _validate_group_name(name)
+        if validated_name.lower() == "default":
+            raise ValueError("Built-in 'Default' group (ID 0) cannot be deleted.")
+
+        encoded_name = _encode_path_segment(validated_name)
+        response = await self._request(
+            "DELETE", f"/api/groups/{encoded_name}", allow_404=True
+        )
+        return response.status_code != 404
+
+    # ------------------------------------------------------------------
+    # Client Management Methods (`/api/clients`)
+    # ------------------------------------------------------------------
+
+    async def list_clients(self) -> List[PiholeClient]:
+        """List all Pi-hole client records via `GET /api/clients`."""
+        response = await self._request("GET", "/api/clients")
+        data = _parse_json_dict(response, "GET /api/clients")
+        raw_clients = data.get("clients")
+        if not isinstance(raw_clients, list):
+            return []
+        return [
+            self._parse_client(item)
+            for item in raw_clients
+            if isinstance(item, dict)
+        ]
+
+    async def get_client(self, client: str) -> Optional[PiholeClient]:
+        """Fetch a single Pi-hole client via `GET /api/clients/{client}`, or return None."""
+        validated_client = _validate_client_identifier(client)
+        encoded_client = _encode_path_segment(validated_client)
+
+        response = await self._request(
+            "GET", f"/api/clients/{encoded_client}", allow_404=True
+        )
+        if response.status_code == 404:
+            return None
+
+        data = _parse_json_dict(response, f"GET /api/clients/{validated_client}")
+        raw_clients = data.get("clients")
+        if not isinstance(raw_clients, list) or not raw_clients or not isinstance(
+            raw_clients[0], dict
+        ):
+            return None
+        return self._parse_client(raw_clients[0])
+
+    async def create_client(
+        self,
+        client: str,
+        groups: Optional[Sequence[int]] = None,
+        comment: Optional[str] = None,
+    ) -> PiholeClient:
+        """
+        Enroll a client in Pi-hole via `POST /api/clients`.
+
+        Defaults to `[0]` (Default group) ONLY when `groups is None`; an explicit
+        empty list `groups=[]` is preserved as `[]` (no blocking groups).
+        """
+        validated_client = _validate_client_identifier(client)
+        # Preserve `[]` explicitly when caller requests zero blocking groups.
+        target_groups = _validate_group_ids(groups, default=[0])
+
+        body: Dict[str, Any] = {
+            "client": validated_client,
+            "comment": comment,
+            "groups": target_groups,
+        }
+        response = await self._request("POST", "/api/clients", json_body=body)
+        data = _parse_json_dict(response, "POST /api/clients")
+        _check_processed_errors(data, "POST /api/clients")
+
+        raw_clients = data.get("clients")
+        if isinstance(raw_clients, list) and raw_clients and isinstance(
+            raw_clients[0], dict
+        ):
+            return self._parse_client(raw_clients[0])
+
+        return PiholeClient(
+            id=None,
+            client=validated_client,
+            comment=comment,
+            groups=target_groups,
+        )
+
+    async def update_client(
+        self,
+        client: str,
+        groups: Optional[Sequence[int]] = None,
+        comment: Any = _UNSET,
+    ) -> PiholeClient:
+        """
+        Update a Pi-hole client via `PUT /api/clients/{client}` while preserving
+        existing `comment` or `groups` when omitted. Explicit `groups=[]` is preserved.
+        """
+        validated_client = _validate_client_identifier(client)
+        encoded_client = _encode_path_segment(validated_client)
+
+        existing: Optional[PiholeClient] = None
+        if groups is None or comment is _UNSET:
+            existing = await self.get_client(validated_client)
+            if existing is None:
+                raise PiholeError(f"Pi-hole client '{validated_client}' was not found.")
+
+        resolved_groups = (
+            _validate_group_ids(groups)
+            if groups is not None
+            else (existing.groups if existing is not None else [])
+        )
+        resolved_comment = (
+            existing.comment if (comment is _UNSET and existing is not None) else comment
+        )
+
+        body: Dict[str, Any] = {
+            "comment": resolved_comment,
+            "groups": resolved_groups,
+        }
+        response = await self._request(
+            "PUT", f"/api/clients/{encoded_client}", json_body=body
+        )
+        data = _parse_json_dict(response, f"PUT /api/clients/{validated_client}")
+        _check_processed_errors(data, "PUT /api/clients")
+
+        raw_clients = data.get("clients")
+        if isinstance(raw_clients, list) and raw_clients and isinstance(
+            raw_clients[0], dict
+        ):
+            return self._parse_client(raw_clients[0])
+
+        return PiholeClient(
+            id=existing.id if existing is not None else None,
+            client=validated_client,
+            comment=resolved_comment,
+            groups=resolved_groups,
+            name=existing.name if existing is not None else None,
+        )
+
+    async def delete_client(self, client: str) -> bool:
+        """Remove a Pi-hole client enrollment via `DELETE /api/clients/{client}`."""
+        validated_client = _validate_client_identifier(client)
+        encoded_client = _encode_path_segment(validated_client)
+
+        response = await self._request(
+            "DELETE", f"/api/clients/{encoded_client}", allow_404=True
+        )
+        return response.status_code != 404
+
+    # ------------------------------------------------------------------
+    # Filter List Management Methods (`/api/lists`)
+    # ------------------------------------------------------------------
+
+    async def list_filter_lists(
+        self, list_type: Optional[Literal["allow", "block"]] = None
+    ) -> List[PiholeFilterList]:
+        """List blocklists and/or allowlists via `GET /api/lists`."""
+        validated_type: Optional[Literal["allow", "block"]] = (
+            _validate_list_type(list_type) if list_type is not None else None
+        )
+        params: Optional[Dict[str, Any]] = (
+            {"type": validated_type} if validated_type is not None else None
+        )
+
+        response = await self._request("GET", "/api/lists", params=params)
+        data = _parse_json_dict(response, "GET /api/lists")
+        raw_lists = data.get("lists")
+        if not isinstance(raw_lists, list):
+            return []
+
+        parsed = [
+            self._parse_filter_list(item, fallback_type=validated_type or "block")
+            for item in raw_lists
+            if isinstance(item, dict)
+        ]
+        if validated_type is not None:
+            return [entry for entry in parsed if entry.list_type == validated_type]
+        return parsed
+
+    async def _get_filter_list(
+        self, address: str, list_type: Literal["allow", "block"]
+    ) -> Optional[PiholeFilterList]:
+        """Fetch a single Pi-hole filter list by URL and polarity (`?type=allow|block`)."""
+        encoded_address = _encode_path_segment(address)
+        response = await self._request(
+            "GET",
+            f"/api/lists/{encoded_address}",
+            params={"type": list_type},
+            allow_404=True,
+        )
+        if response.status_code == 404:
+            return None
+
+        data = _parse_json_dict(response, "GET /api/lists/{list}")
+        raw_lists = data.get("lists")
+        if not isinstance(raw_lists, list) or not raw_lists or not isinstance(
+            raw_lists[0], dict
+        ):
+            return None
+        return self._parse_filter_list(raw_lists[0], fallback_type=list_type)
+
+    async def create_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+        groups: Optional[Sequence[int]] = None,
+        comment: Optional[str] = None,
+        enabled: bool = True,
+    ) -> PiholeFilterList:
+        """Add a filter list subscription via `POST /api/lists`."""
+        validated_address = _validate_list_address(address)
+        validated_type = _validate_list_type(list_type)
+        # Preserve `[]` explicitly when caller intends empty group membership.
+        target_groups = _validate_group_ids(groups, default=[0])
+
+        body: Dict[str, Any] = {
+            "address": validated_address,
+            "type": validated_type,
+            "comment": comment,
+            "groups": target_groups,
+            "enabled": bool(enabled),
+        }
+        response = await self._request("POST", "/api/lists", json_body=body)
+        data = _parse_json_dict(response, "POST /api/lists")
+        _check_processed_errors(data, "POST /api/lists")
+
+        raw_lists = data.get("lists")
+        if isinstance(raw_lists, list) and raw_lists and isinstance(raw_lists[0], dict):
+            return self._parse_filter_list(raw_lists[0], fallback_type=validated_type)
+
+        return PiholeFilterList(
+            id=None,
+            address=validated_address,
+            list_type=validated_type,
+            comment=comment,
+            groups=target_groups,
+            enabled=bool(enabled),
+        )
+
+    async def update_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+        groups: Optional[Sequence[int]] = None,
+        comment: Any = _UNSET,
+        enabled: Optional[bool] = None,
+    ) -> PiholeFilterList:
+        """
+        Update a filter list via `PUT /api/lists/{list}?type=allow|block` while
+        preserving omitted `comment`, `groups`, and `enabled` values.
+        """
+        validated_address = _validate_list_address(address)
+        validated_type = _validate_list_type(list_type)
+        encoded_address = _encode_path_segment(validated_address)
+
+        existing: Optional[PiholeFilterList] = None
+        if groups is None or comment is _UNSET or enabled is None:
+            existing = await self._get_filter_list(validated_address, validated_type)
+            if existing is None:
+                raise PiholeError(
+                    f"Pi-hole {validated_type} list '{validated_address}' was not found."
+                )
+
+        resolved_groups = (
+            _validate_group_ids(groups)
+            if groups is not None
+            else (existing.groups if existing is not None else [])
+        )
+        resolved_comment = (
+            existing.comment if (comment is _UNSET and existing is not None) else comment
+        )
+        resolved_enabled = (
+            bool(enabled)
+            if enabled is not None
+            else (existing.enabled if existing is not None else True)
+        )
+
+        body: Dict[str, Any] = {
+            "type": validated_type,
+            "comment": resolved_comment,
+            "groups": resolved_groups,
+            "enabled": resolved_enabled,
+        }
+        response = await self._request(
+            "PUT",
+            f"/api/lists/{encoded_address}",
+            params={"type": validated_type},
+            json_body=body,
+        )
+        data = _parse_json_dict(response, "PUT /api/lists/{list}")
+        _check_processed_errors(data, "PUT /api/lists")
+
+        raw_lists = data.get("lists")
+        if isinstance(raw_lists, list) and raw_lists and isinstance(raw_lists[0], dict):
+            return self._parse_filter_list(raw_lists[0], fallback_type=validated_type)
+
+        return PiholeFilterList(
+            id=existing.id if existing is not None else None,
+            address=validated_address,
+            list_type=validated_type,
+            comment=resolved_comment,
+            groups=resolved_groups,
+            enabled=resolved_enabled,
+        )
+
+    async def delete_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+    ) -> bool:
+        """Delete a filter list via `DELETE /api/lists/{list}?type=allow|block`."""
+        validated_address = _validate_list_address(address)
+        validated_type = _validate_list_type(list_type)
+        encoded_address = _encode_path_segment(validated_address)
+
+        response = await self._request(
+            "DELETE",
+            f"/api/lists/{encoded_address}",
+            params={"type": validated_type},
             allow_404=True,
         )
         return response.status_code != 404
