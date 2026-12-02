@@ -17,6 +17,7 @@ from app.core.logging import configure_logging
 from app.db.seed import ensure_initial_admin
 from app.db.session import AsyncSessionLocal, engine
 from app.integrations.pihole.client import pihole_adapter
+from app.web.spa import register_spa_hosting
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +83,14 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
             allow_headers=["*"],
         )
 
-    # Mount all version 1 API endpoints under /api/v1
+    # Mount all version 1 API endpoints under /api/v1 first so API routes keep top priority.
     application.include_router(api_v1_router)
+
+    # Register compiled React SPA static hosting only when SERVE_FRONTEND=True
+    # (default in production; omitted in development where Vite serves on :5173).
+    if active_settings.SERVE_FRONTEND:
+        register_spa_hosting(application, active_settings.resolved_frontend_dist_dir)
+
     # Expose active per-instance settings cleanly on `app.state` for test inspection
     # (note: `lifespan` continues using module-level DB engine/seed singletons cleanly).
     application.state.settings = active_settings
