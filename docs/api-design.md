@@ -108,3 +108,31 @@ LANShield uses **Pi-hole v6's supported native REST API** (never scraping HTML p
 | `POST` | `/api/v1/ott-research` | Adds a new documented compatibility finding or test result. |
 | `PATCH` | `/api/v1/ott-research/{id}` | Updates safe/breaking domain lists or test summary. |
 | `POST` | `/api/v1/ott-research/{id}/apply-safe-allowlist` | One-click helper to apply known `breaking_domains` to a selected policy's allowlist so playback doesn't break. |
+
+---
+
+## 4. Windows Network & Port 53 Preflight Diagnostics (`GET /api/v1/network/diagnostics`, Task W1)
+
+> **Authentication & Read-Only Safety:** Requires administrator JWT authentication (`require_admin`, returning `401 Unauthorized` without token and `403 Forbidden` for non-admin roles). Performs strictly read-only inspection without changing Windows services, firewall rules, registry entries, NIC settings, or router settings, and does not create `audit_logs` rows.
+
+### Response Schema (`NetworkDiagnosticsResponse`)
+- `platform` (`win32`, `linux`, etc.) & `platform_status` (`supported_windows`, `unsupported_platform`, `inspection_error`)
+- `adapters` (`List[NetworkAdapterInfo]`):
+  - `adapter_name`, `adapter_description`, `adapter_type` (`wifi`, `ethernet`, `loopback`, `virtual`, `other`), `connection_status` (`up`, `disconnected`, `unknown`)
+  - `ipv4_addresses`, `ipv6_addresses`
+  - Boolean classifications: `is_loopback`, `is_virtual`, `has_apipa_ipv4`, `has_ipv6_link_local`, `is_eligible_lan_candidate`
+- `candidate_lan_ipv4_addresses` & `recommended_lan_ipv4`
+- `port_53_diagnostics` (`List[PortDiagnosticInfo]`): separate `udp` and `tcp` port `53` checks with `status` (`available`, `occupied`, `conflict`, `unknown`), `local_address`, `is_wildcard`, `affects_candidate_lan_ips`, optional `process_id`, `process_name`, and `detail`
+- `shared_access_status` (`running`, `stopped`, `start_pending`, `stop_pending`, `paused`, `not_installed`, `unknown`)
+- `warnings`, `remediation_steps`, `checked_at` (UTC)
+
+### Adapter Classifications & Port 53 Rules
+- Physical `wifi` / `ethernet` candidacy is determined from Windows hardware metadata (`HardwareInterface`, `Virtual`, `NdisPhysicalMedium`, driver description), **never** solely from adapter name (`"Wi-Fi"`).
+- IPv4 APIPA (`169.254.0.0/16`) is flagged via `has_apipa_ipv4=true` and excluded from `candidate_lan_ipv4_addresses`, whereas dual-stack IPv6 link-local (`fe80::/10`) is tracked separately via `has_ipv6_link_local=true` and does not disqualify a healthy LAN IPv4 adapter.
+- Wildcard listeners (`0.0.0.0`, `::`) or listeners on an eligible LAN IPv4 report `status: "conflict"`. Non-candidate listeners (e.g., `127.0.0.1` only) report `status: "occupied"`.
+- If PowerShell / CIM permissions are denied, timed out, or missing, port 53 reports `status: "unknown"` (never falsely claiming `"available"`).
+
+### Warning States & Limitations
+- Warns clearly when `SharedAccess` (Windows Mobile Hotspot / ICS) is `running`, when UDP/TCP port 53 has conflicts or `unknown` probe states, or when no physical active LAN IPv4 candidate exists.
+- On Linux/Docker containers (`platform != "win32"`), returns `platform_status: "unsupported_platform"` with `unknown` port/service states and does not crash.
+- Process names for privileged/SYSTEM processes (`OwningProcess`) may be `null` when inspected without elevated Windows privileges.
