@@ -31,6 +31,7 @@ from app.schemas.dns import (
     DNSStatsResponse,
     DNSStatusResponse,
     DNSToggleRequest,
+    DNSTopClientsResponse,
     DNSTopDomainsResponse,
     DomainRuleListResponse,
     DomainRuleRequest,
@@ -193,6 +194,27 @@ async def get_top_domains(
     """
     try:
         return await service.get_top_domains(count=count)
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+
+@router.get(
+    "/top-clients",
+    response_model=DNSTopClientsResponse,
+    summary="Get top clients ranked by total and blocked DNS queries",
+)
+async def get_top_clients(
+    count: int = Query(default=10, ge=1, le=100),
+    _admin: User = Depends(require_admin),
+    service: DNSService = Depends(get_dns_service),
+) -> DNSTopClientsResponse:
+    """
+    Retrieve top querying clients ranked by total and blocked queries from Pi-hole.
+
+    Read-only administrative endpoint; does not record PostgreSQL `audit_logs`.
+    """
+    try:
+        return await service.get_top_clients(count=count)
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
 

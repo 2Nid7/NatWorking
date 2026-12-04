@@ -15,6 +15,8 @@ from app.schemas.dns import (
     DNSQueryListResponse,
     DNSStatsResponse,
     DNSStatusResponse,
+    DNSTopClientItem,
+    DNSTopClientsResponse,
     DNSTopDomainItem,
     DNSTopDomainsResponse,
     DomainRuleListResponse,
@@ -95,6 +97,30 @@ class DNSService:
             ],
             blocked=[
                 DNSTopDomainItem(domain=entry.domain, count=entry.count)
+                for entry in blocked_entries
+            ],
+            limit=count,
+        )
+
+    async def get_top_clients(self, count: int = 10) -> DNSTopClientsResponse:
+        """
+        Fetch top querying clients ranked by total and blocked queries concurrently.
+
+        Executes both read-only provider lookups concurrently via `asyncio.gather`
+        without writing to PostgreSQL or generating audit logs.
+        """
+        total_entries, blocked_entries = await asyncio.gather(
+            self._provider.get_top_clients(blocked=False, count=count),
+            self._provider.get_top_clients(blocked=True, count=count),
+        )
+
+        return DNSTopClientsResponse(
+            total_clients=[
+                DNSTopClientItem(ip=entry.ip, name=entry.name, count=entry.count)
+                for entry in total_entries
+            ],
+            blocked_clients=[
+                DNSTopClientItem(ip=entry.ip, name=entry.name, count=entry.count)
                 for entry in blocked_entries
             ],
             limit=count,

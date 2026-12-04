@@ -46,6 +46,15 @@ class DNSTopDomainEntry:
 
 
 @dataclass(frozen=True)
+class DNSTopClientEntry:
+    """Normalized top querying client entry returned by the DNS engine."""
+
+    ip: str
+    name: Optional[str]
+    count: int
+
+
+@dataclass(frozen=True)
 class DNSQueryRecord:
     """Normalized single DNS query log entry returned by the DNS engine."""
 
@@ -173,6 +182,24 @@ class DNSProvider(ABC):
             blocked: When False (default), return top permitted domains; when
                 True, return top blocked domains.
             count: Maximum number of domain entries to return (1 through 100).
+
+        Kept non-abstract with a `NotImplementedError` default so existing
+        provider test fakes remain compatible without forced updates.
+        """
+        raise NotImplementedError
+
+    async def get_top_clients(
+        self,
+        blocked: bool = False,
+        count: int = 10,
+    ) -> List[DNSTopClientEntry]:
+        """
+        Retrieve top querying clients ranked by total or blocked DNS queries.
+
+        Args:
+            blocked: When False (default), rank by total queries; when True,
+                rank by blocked queries.
+            count: Maximum number of client entries to return (1 through 100).
 
         Kept non-abstract with a `NotImplementedError` default so existing
         provider test fakes remain compatible without forced updates.

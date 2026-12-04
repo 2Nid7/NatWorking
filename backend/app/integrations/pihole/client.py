@@ -30,6 +30,7 @@ from app.integrations.pihole.base import (
     DNSQueryPage,
     DNSQueryRecord,
     DNSSummaryStats,
+    DNSTopClientEntry,
     DNSTopDomainEntry,
     PiholeClient,
     PiholeFilterList,
@@ -581,6 +582,78 @@ class PiholeV6Adapter(DNSProvider):
 
             entries.append(
                 DNSTopDomainEntry(domain=raw_domain.strip(), count=parsed_count)
+            )
+
+        return entries
+
+    async def get_top_clients(
+        self,
+        blocked: bool = False,
+        count: int = 10,
+    ) -> List[DNSTopClientEntry]:
+        """
+        Query `GET /api/stats/top_clients` for top querying clients.
+
+        Validates `count` (integer 1..100, rejecting booleans explicitly) before
+        calling `_request`, validates client IPs with Python's `ipaddress` module
+        (via `normalize_and_validate_ip`), skips malformed entries safely, and
+        raises `PiholeError` on malformed JSON or a non-list `clients` field.
+        """
+        # Booleans subclass int in Python, so reject bool explicitly before bounds checking
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 1
+            or count > 100
+        ):
+            raise ValueError("count must be an integer between 1 and 100.")
+
+        response = await self._request(
+            "GET",
+            "/api/stats/top_clients",
+            params={"blocked": bool(blocked), "count": count},
+        )
+        data = _parse_json_dict(response, "GET /api/stats/top_clients")
+
+        # Missing `clients` field is treated as empty; present non-list raises PiholeError
+        if "clients" not in data:
+            return []
+        raw_clients = data["clients"]
+        if not isinstance(raw_clients, list):
+            raise PiholeError(
+                "Pi-hole GET /api/stats/top_clients returned a non-list 'clients' field."
+            )
+
+        entries: List[DNSTopClientEntry] = []
+        for item in raw_clients:
+            if not isinstance(item, dict):
+                continue
+
+            raw_ip = item.get("ip")
+            if not isinstance(raw_ip, str):
+                continue
+            try:
+                # Uses ipaddress.ip_address internally to normalize IPv4/IPv6 and reject invalid IPs
+                normalized_ip, _ = normalize_and_validate_ip(raw_ip)
+            except ValueError:
+                continue
+
+            # Parse non-negative integer count while ignoring booleans and malformed values
+            parsed_count = _parse_optional_int(item.get("count"))
+            if parsed_count is None or parsed_count < 0:
+                continue
+
+            raw_name = item.get("name")
+            cleaned_name = (
+                raw_name.strip() or None if isinstance(raw_name, str) else None
+            )
+
+            entries.append(
+                DNSTopClientEntry(
+                    ip=normalized_ip,
+                    name=cleaned_name,
+                    count=parsed_count,
+                )
             )
 
         return entries

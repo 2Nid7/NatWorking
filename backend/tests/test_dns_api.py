@@ -21,11 +21,13 @@ from app.integrations.pihole.base import (
     DNSQueryPage,
     DNSQueryRecord,
     DNSSummaryStats,
+    DNSTopClientEntry,
     DNSTopDomainEntry,
 )
 from app.integrations.pihole.exceptions import PiholeConnectionError
 from app.main import app
 from app.models.user import User
+from app.services.dns_service import DNSService
 
 
 class FakeDNSProvider(DNSProvider):
@@ -37,6 +39,7 @@ class FakeDNSProvider(DNSProvider):
         self.fail_connection = fail_connection
         self.rules: Dict[str, DNSDomainRule] = {}
         self.top_domains_calls: List[tuple[bool, int]] = []
+        self.top_clients_calls: List[tuple[bool, int]] = []
 
     async def is_reachable(self) -> bool:
         return not self.fail_connection
@@ -79,6 +82,21 @@ class FakeDNSProvider(DNSProvider):
         if blocked:
             return [DNSTopDomainEntry(domain="ads.example.test", count=42)][:count]
         return [DNSTopDomainEntry(domain="api.example.test", count=100)][:count]
+
+    async def get_top_clients(
+        self, blocked: bool = False, count: int = 10
+    ) -> List[DNSTopClientEntry]:
+        self.top_clients_calls.append((blocked, count))
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        if blocked:
+            return [
+                DNSTopClientEntry(ip="192.168.0.44", name="raspberrypi.lan", count=315)
+            ][:count]
+        return [
+            DNSTopClientEntry(ip="192.168.0.44", name="raspberrypi.lan", count=5896),
+            DNSTopClientEntry(ip="192.168.0.10", name=None, count=412),
+        ][:count]
 
     async def get_recent_queries(
         self,
@@ -169,6 +187,7 @@ async def test_dns_endpoints_require_authentication() -> None:
             ("GET", "/api/v1/dns/status"),
             ("GET", "/api/v1/dns/stats"),
             ("GET", "/api/v1/dns/top-domains"),
+            ("GET", "/api/v1/dns/top-clients"),
             ("GET", "/api/v1/dns/queries"),
             ("POST", "/api/v1/dns/enable"),
             ("POST", "/api/v1/dns/disable"),
@@ -384,6 +403,66 @@ async def test_dns_top_domains_endpoint_defaults_validation_and_error_mapping() 
                 fail_connection=True
             )
             err_res = await client.get("/api/v1/dns/top-domains")
+            assert err_res.status_code == 503
+            assert "Simulated offline Pi-hole" not in err_res.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_service_get_top_clients_fetches_both_rankings() -> None:
+    """`DNSService.get_top_clients` fetches total and blocked rankings and returns limit."""
+    fake_provider = FakeDNSProvider()
+    service = DNSService(provider=fake_provider)
+
+    result = await service.get_top_clients(count=5)
+
+    assert set(fake_provider.top_clients_calls) == {(False, 5), (True, 5)}
+    assert result.limit == 5
+    assert [item.model_dump() for item in result.total_clients] == [
+        {"ip": "192.168.0.44", "name": "raspberrypi.lan", "count": 5896},
+        {"ip": "192.168.0.10", "name": None, "count": 412},
+    ]
+    assert [item.model_dump() for item in result.blocked_clients] == [
+        {"ip": "192.168.0.44", "name": "raspberrypi.lan", "count": 315},
+    ]
+
+
+async def test_dns_top_clients_endpoint_defaults_validation_and_error_mapping() -> None:
+    """`GET /api/v1/dns/top-clients` returns both rankings, enforces bounds, and maps 503."""
+    fake_provider = FakeDNSProvider()
+    app.dependency_overrides[get_dns_provider] = lambda: fake_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            default_res = await client.get("/api/v1/dns/top-clients")
+            assert default_res.status_code == 200
+            assert default_res.json() == {
+                "total_clients": [
+                    {"ip": "192.168.0.44", "name": "raspberrypi.lan", "count": 5896},
+                    {"ip": "192.168.0.10", "name": None, "count": 412},
+                ],
+                "blocked_clients": [
+                    {"ip": "192.168.0.44", "name": "raspberrypi.lan", "count": 315},
+                ],
+                "limit": 10,
+            }
+            assert set(fake_provider.top_clients_calls) == {(False, 10), (True, 10)}
+
+            custom_res = await client.get("/api/v1/dns/top-clients?count=25")
+            assert custom_res.status_code == 200
+            assert custom_res.json()["limit"] == 25
+
+            low_res = await client.get("/api/v1/dns/top-clients?count=0")
+            high_res = await client.get("/api/v1/dns/top-clients?count=101")
+            assert low_res.status_code == 422
+            assert high_res.status_code == 422
+
+            app.dependency_overrides[get_dns_provider] = lambda: FakeDNSProvider(
+                fail_connection=True
+            )
+            err_res = await client.get("/api/v1/dns/top-clients")
             assert err_res.status_code == 503
             assert "Simulated offline Pi-hole" not in err_res.text
     finally:

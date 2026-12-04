@@ -80,6 +80,22 @@ class DNSTopDomainsResponse(BaseModel):
     limit: int = Field(..., ge=1, le=100)
 
 
+class DNSTopClientItem(BaseModel):
+    """Single top querying client entry returned by Pi-hole."""
+
+    ip: str
+    name: Optional[str] = None
+    count: int = Field(..., ge=0)
+
+
+class DNSTopClientsResponse(BaseModel):
+    """Combined top clients ranked by total and blocked DNS queries."""
+
+    total_clients: List[DNSTopClientItem]
+    blocked_clients: List[DNSTopClientItem]
+    limit: int = Field(..., ge=1, le=100)
+
+
 class DNSToggleRequest(BaseModel):
     """Payload to enable, disable, or temporarily pause DNS filtering."""
 

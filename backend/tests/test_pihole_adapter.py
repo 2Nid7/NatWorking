@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from app.integrations.pihole.base import DNSTopDomainEntry
+from app.integrations.pihole.base import DNSTopClientEntry, DNSTopDomainEntry
 from app.integrations.pihole.client import PiholeV6Adapter
 from app.integrations.pihole.exceptions import (
     PiholeAuthError,
@@ -976,5 +976,230 @@ async def test_pihole_adapter_get_top_domains_propagates_auth_and_connection_err
     try:
         with pytest.raises(PiholeConnectionError):
             await conn_adapter.get_top_domains()
+    finally:
+        await conn_adapter.close()
+
+
+async def test_pihole_adapter_get_top_clients_total_and_blocked() -> None:
+    """Adapter queries /api/stats/top_clients and normalizes IPv4/IPv6, hostnames, and counts."""
+    recorded_params: list[tuple[str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "sid-tc", "csrf": "csrf-tc"}},
+            )
+        if request.url.path == "/api/stats/top_clients" and request.method == "GET":
+            blocked_param = request.url.params.get("blocked")
+            count_param = request.url.params.get("count")
+            recorded_params.append((blocked_param, count_param))
+            if blocked_param == "true":
+                return httpx.Response(
+                    200,
+                    json={
+                        "clients": [
+                            {"ip": "2001:0db8:0000::0044", "name": None, "count": 900},
+                            {"ip": "192.168.0.50", "name": "   ", "count": 0},
+                        ],
+                        "total_queries": 29160,
+                        "blocked_queries": 6379,
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "clients": [
+                        {"ip": "192.168.0.44", "name": " raspberrypi.lan ", "count": 5896},
+                        {"ip": "192.168.0.10", "count": 412},
+                    ],
+                    "total_queries": 29160,
+                    "blocked_queries": 6379,
+                },
+            )
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await adapter._client.aclose()
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        total_clients = await adapter.get_top_clients(blocked=False, count=5)
+        blocked_clients = await adapter.get_top_clients(blocked=True, count=15)
+    finally:
+        await adapter.close()
+
+    assert recorded_params == [("false", "5"), ("true", "15")]
+    assert total_clients == [
+        DNSTopClientEntry(ip="192.168.0.44", name="raspberrypi.lan", count=5896),
+        DNSTopClientEntry(ip="192.168.0.10", name=None, count=412),
+    ]
+    assert blocked_clients == [
+        DNSTopClientEntry(ip="2001:db8::44", name=None, count=900),
+        DNSTopClientEntry(ip="192.168.0.50", name=None, count=0),
+    ]
+
+
+async def test_pihole_adapter_get_top_clients_handles_missing_and_malformed_entries() -> None:
+    """Missing clients key returns [], while invalid IPs and bad entries are skipped safely."""
+    responses = iter(
+        [
+            httpx.Response(200, json={"total_queries": 100}),
+            httpx.Response(
+                200,
+                json={
+                    "clients": [
+                        "not-a-dict",
+                        {"ip": "", "name": "empty", "count": 10},
+                        {"ip": 12345, "name": "non-str-ip", "count": 10},
+                        {"ip": "999.999.1.1", "name": "bad-ip", "count": 10},
+                        {"ip": "not-an-ip", "name": "bad-ip2", "count": 10},
+                        {"ip": "192.168.1.20", "name": "bool-count", "count": True},
+                        {"ip": "192.168.1.21", "name": "neg-count", "count": -1},
+                        {"ip": "192.168.1.22", "name": "bad-count", "count": "abc"},
+                        {"ip": "192.168.1.23", "name": "missing-count"},
+                        {"ip": "192.168.1.30", "name": "valid.lan", "count": 77},
+                    ]
+                },
+            ),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "sid-cm", "csrf": "csrf-cm"}},
+            )
+        if request.url.path == "/api/stats/top_clients":
+            return next(responses)
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await adapter._client.aclose()
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        missing_result = await adapter.get_top_clients()
+        filtered_result = await adapter.get_top_clients()
+    finally:
+        await adapter.close()
+
+    assert missing_result == []
+    assert filtered_result == [
+        DNSTopClientEntry(ip="192.168.1.30", name="valid.lan", count=77),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        httpx.Response(200, content=b"not-json"),
+        httpx.Response(200, json=["not", "a", "dict"]),
+        httpx.Response(200, json={"clients": "not-a-list"}),
+        httpx.Response(200, json={"clients": None}),
+        httpx.Response(200, json={"clients": 123}),
+    ],
+)
+async def test_pihole_adapter_get_top_clients_rejects_malformed_payloads(
+    bad_response: httpx.Response,
+) -> None:
+    """Malformed JSON, non-dict bodies, or non-list clients fields raise PiholeError."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "sid-cb", "csrf": "csrf-cb"}},
+            )
+        if request.url.path == "/api/stats/top_clients":
+            return bad_response
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await adapter._client.aclose()
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        with pytest.raises(PiholeError):
+            await adapter.get_top_clients()
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.parametrize(
+    "invalid_count",
+    [0, -1, 101, True, False, "10", 2.5, None],
+)
+async def test_pihole_adapter_get_top_clients_rejects_invalid_count_before_http(
+    invalid_count: object,
+) -> None:
+    """Out-of-range, bool, string, float, or None count values fail locally with ValueError."""
+    http_called = False
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal http_called
+        http_called = True
+        return httpx.Response(500)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await adapter._client.aclose()
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        with pytest.raises(ValueError, match="count"):
+            await adapter.get_top_clients(count=invalid_count)  # type: ignore[arg-type]
+    finally:
+        await adapter.close()
+
+    assert http_called is False
+
+
+async def test_pihole_adapter_get_top_clients_propagates_auth_and_connection_errors() -> None:
+    """Auth 401 and network transport failures map cleanly to PiholeAuthError/PiholeConnectionError."""
+    auth_adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="wrong")
+    await auth_adapter._client.aclose()
+    auth_adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(401)),
+    )
+
+    try:
+        with pytest.raises(PiholeAuthError):
+            await auth_adapter.get_top_clients()
+    finally:
+        await auth_adapter.close()
+
+    def conn_fail_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    conn_adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await conn_adapter._client.aclose()
+    conn_adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(conn_fail_handler),
+    )
+
+    try:
+        with pytest.raises(PiholeConnectionError):
+            await conn_adapter.get_top_clients()
     finally:
         await conn_adapter.close()
