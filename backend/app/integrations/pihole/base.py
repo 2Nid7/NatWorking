@@ -38,6 +38,14 @@ class DNSSummaryStats:
 
 
 @dataclass(frozen=True)
+class DNSTopDomainEntry:
+    """Normalized top queried domain entry returned by the DNS engine."""
+
+    domain: str
+    count: int
+
+
+@dataclass(frozen=True)
 class DNSQueryRecord:
     """Normalized single DNS query log entry returned by the DNS engine."""
 
@@ -151,6 +159,24 @@ class DNSProvider(ABC):
     @abstractmethod
     async def get_summary_stats(self) -> DNSSummaryStats:
         """Retrieve overall DNS query counts, block rate, and active client count."""
+        raise NotImplementedError
+
+    async def get_top_domains(
+        self,
+        blocked: bool = False,
+        count: int = 10,
+    ) -> List[DNSTopDomainEntry]:
+        """
+        Retrieve the most frequently queried permitted or blocked domains.
+
+        Args:
+            blocked: When False (default), return top permitted domains; when
+                True, return top blocked domains.
+            count: Maximum number of domain entries to return (1 through 100).
+
+        Kept non-abstract with a `NotImplementedError` default so existing
+        provider test fakes remain compatible without forced updates.
+        """
         raise NotImplementedError
 
     @abstractmethod

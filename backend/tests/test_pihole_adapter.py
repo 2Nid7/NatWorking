@@ -20,8 +20,13 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+from app.integrations.pihole.base import DNSTopDomainEntry
 from app.integrations.pihole.client import PiholeV6Adapter
-from app.integrations.pihole.exceptions import PiholeAuthError, PiholeConnectionError
+from app.integrations.pihole.exceptions import (
+    PiholeAuthError,
+    PiholeConnectionError,
+    PiholeError,
+)
 
 
 async def test_pihole_adapter_caches_session_and_parses_stats() -> None:
@@ -752,3 +757,224 @@ async def test_pihole_adapter_close_propagates_aclose_failure_without_stale_toke
         assert adapter._csrf is None
     finally:
         await mock_client.aclose()
+
+
+async def test_pihole_adapter_get_top_domains_permitted_and_blocked() -> None:
+    """Adapter queries /api/stats/top_domains with exact blocked/count params and parses items."""
+    recorded_params: list[tuple[str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "sid-top", "csrf": "csrf-top"}},
+            )
+        if request.url.path == "/api/stats/top_domains" and request.method == "GET":
+            blocked_param = request.url.params.get("blocked")
+            count_param = request.url.params.get("count")
+            recorded_params.append((blocked_param, count_param))
+            if blocked_param == "true":
+                return httpx.Response(
+                    200,
+                    json={
+                        "domains": [
+                            {"domain": "ads.tracker.test", "count": 42},
+                            {"domain": "metrics.example", "count": 15},
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "domains": [
+                        {"domain": "api.github.com", "count": 120},
+                        {"domain": "docs.python.org", "count": 80},
+                    ]
+                },
+            )
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await adapter._client.aclose()
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        permitted = await adapter.get_top_domains(blocked=False, count=5)
+        blocked = await adapter.get_top_domains(blocked=True, count=15)
+    finally:
+        await adapter.close()
+
+    assert recorded_params == [("false", "5"), ("true", "15")]
+    assert permitted == [
+        DNSTopDomainEntry(domain="api.github.com", count=120),
+        DNSTopDomainEntry(domain="docs.python.org", count=80),
+    ]
+    assert blocked == [
+        DNSTopDomainEntry(domain="ads.tracker.test", count=42),
+        DNSTopDomainEntry(domain="metrics.example", count=15),
+    ]
+
+
+async def test_pihole_adapter_get_top_domains_handles_missing_and_malformed_entries() -> None:
+    """Missing domains key returns [], while malformed individual items are skipped safely."""
+    responses = iter(
+        [
+            httpx.Response(200, json={"took": 0.002}),
+            httpx.Response(
+                200,
+                json={
+                    "domains": [
+                        "not-a-dict",
+                        {"domain": "", "count": 5},
+                        {"domain": "   ", "count": 5},
+                        {"domain": 12345, "count": 5},
+                        {"domain": "bool-count.example", "count": True},
+                        {"domain": "negative-count.example", "count": -1},
+                        {"domain": "bad-count.example", "count": "nan"},
+                        {"domain": "missing-count.example"},
+                        {"domain": "valid.example", "count": 7},
+                        {"domain": "zero.example", "count": 0},
+                    ]
+                },
+            ),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "sid-m", "csrf": "csrf-m"}},
+            )
+        if request.url.path == "/api/stats/top_domains":
+            return next(responses)
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await adapter._client.aclose()
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        missing_result = await adapter.get_top_domains()
+        filtered_result = await adapter.get_top_domains()
+    finally:
+        await adapter.close()
+
+    assert missing_result == []
+    assert filtered_result == [
+        DNSTopDomainEntry(domain="valid.example", count=7),
+        DNSTopDomainEntry(domain="zero.example", count=0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        httpx.Response(200, content=b"<html>not json</html>"),
+        httpx.Response(200, json=["not", "a", "dict"]),
+        httpx.Response(200, json={"domains": "not-a-list"}),
+        httpx.Response(200, json={"domains": None}),
+    ],
+)
+async def test_pihole_adapter_get_top_domains_rejects_malformed_payloads(
+    bad_response: httpx.Response,
+) -> None:
+    """Malformed JSON, non-dict payloads, or non-list domains fields raise PiholeError."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"session": {"valid": True, "sid": "sid-bad", "csrf": "csrf-bad"}},
+            )
+        if request.url.path == "/api/stats/top_domains":
+            return bad_response
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await adapter._client.aclose()
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        with pytest.raises(PiholeError):
+            await adapter.get_top_domains()
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.parametrize(
+    "invalid_count",
+    [0, -1, 101, True, False, "10", 2.5, None],
+)
+async def test_pihole_adapter_get_top_domains_rejects_invalid_count_before_http(
+    invalid_count: object,
+) -> None:
+    """Out-of-range, bool, float, string, or None count values fail locally with ValueError."""
+    http_called = False
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal http_called
+        http_called = True
+        return httpx.Response(500)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await adapter._client.aclose()
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        with pytest.raises(ValueError, match="count"):
+            await adapter.get_top_domains(count=invalid_count)  # type: ignore[arg-type]
+    finally:
+        await adapter.close()
+
+    assert http_called is False
+
+
+async def test_pihole_adapter_get_top_domains_propagates_auth_and_connection_errors() -> None:
+    """Auth 401 and network transport failures map cleanly to PiholeAuthError/PiholeConnectionError."""
+    auth_adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="wrong")
+    await auth_adapter._client.aclose()
+    auth_adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(401)),
+    )
+
+    try:
+        with pytest.raises(PiholeAuthError):
+            await auth_adapter.get_top_domains()
+    finally:
+        await auth_adapter.close()
+
+    def conn_fail_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    conn_adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    await conn_adapter._client.aclose()
+    conn_adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(conn_fail_handler),
+    )
+
+    try:
+        with pytest.raises(PiholeConnectionError):
+            await conn_adapter.get_top_domains()
+    finally:
+        await conn_adapter.close()

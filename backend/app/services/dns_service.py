@@ -15,6 +15,8 @@ from app.schemas.dns import (
     DNSQueryListResponse,
     DNSStatsResponse,
     DNSStatusResponse,
+    DNSTopDomainItem,
+    DNSTopDomainsResponse,
     DomainRuleListResponse,
     DomainRuleResponse,
     GravityRefreshResponse,
@@ -72,6 +74,30 @@ class DNSService:
             domains_being_blocked=summary.domains_being_blocked,
             active_clients=summary.active_clients,
             blocking_enabled=blocking.enabled,
+        )
+
+    async def get_top_domains(self, count: int = 10) -> DNSTopDomainsResponse:
+        """
+        Fetch the most frequently queried permitted and blocked domains concurrently.
+
+        Executes both read-only provider lookups in parallel via `asyncio.gather`
+        so dashboard widgets receive both rankings in a single backend round-trip.
+        """
+        permitted_entries, blocked_entries = await asyncio.gather(
+            self._provider.get_top_domains(blocked=False, count=count),
+            self._provider.get_top_domains(blocked=True, count=count),
+        )
+
+        return DNSTopDomainsResponse(
+            permitted=[
+                DNSTopDomainItem(domain=entry.domain, count=entry.count)
+                for entry in permitted_entries
+            ],
+            blocked=[
+                DNSTopDomainItem(domain=entry.domain, count=entry.count)
+                for entry in blocked_entries
+            ],
+            limit=count,
         )
 
     async def get_recent_queries(

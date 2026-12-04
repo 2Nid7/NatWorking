@@ -30,6 +30,7 @@ from app.integrations.pihole.base import (
     DNSQueryPage,
     DNSQueryRecord,
     DNSSummaryStats,
+    DNSTopDomainEntry,
     PiholeClient,
     PiholeFilterList,
     PiholeGroup,
@@ -525,6 +526,64 @@ class PiholeV6Adapter(DNSProvider):
             domains_being_blocked=int(gravity.get("domains_being_blocked", 0)),
             active_clients=int(clients.get("active", 0)),
         )
+
+    async def get_top_domains(
+        self,
+        blocked: bool = False,
+        count: int = 10,
+    ) -> List[DNSTopDomainEntry]:
+        """
+        Query `GET /api/stats/top_domains` for top permitted or blocked domains.
+
+        Validates `count` (1..100, rejecting booleans explicitly) before sending
+        the authenticated request, skips malformed individual entries safely, and
+        raises `PiholeError` if Pi-hole returns malformed JSON or a non-list
+        `domains` field.
+        """
+        # Booleans subclass int in Python, so reject bool explicitly before range checks
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 1
+            or count > 100
+        ):
+            raise ValueError("count must be an integer between 1 and 100.")
+
+        response = await self._request(
+            "GET",
+            "/api/stats/top_domains",
+            params={"blocked": bool(blocked), "count": count},
+        )
+        data = _parse_json_dict(response, "GET /api/stats/top_domains")
+
+        # Missing `domains` key is treated as an empty ranking; present non-list raises PiholeError
+        if "domains" not in data:
+            return []
+        raw_domains = data["domains"]
+        if not isinstance(raw_domains, list):
+            raise PiholeError(
+                "Pi-hole GET /api/stats/top_domains returned a non-list 'domains' field."
+            )
+
+        entries: List[DNSTopDomainEntry] = []
+        for item in raw_domains:
+            if not isinstance(item, dict):
+                continue
+
+            raw_domain = item.get("domain")
+            if not isinstance(raw_domain, str) or not raw_domain.strip():
+                continue
+
+            # Parse non-negative integer count while ignoring booleans and malformed values
+            parsed_count = _parse_optional_int(item.get("count"))
+            if parsed_count is None or parsed_count < 0:
+                continue
+
+            entries.append(
+                DNSTopDomainEntry(domain=raw_domain.strip(), count=parsed_count)
+            )
+
+        return entries
 
     async def get_recent_queries(
         self,

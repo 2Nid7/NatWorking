@@ -65,6 +65,21 @@ class DNSStatsResponse(BaseModel):
     blocking_enabled: bool
 
 
+class DNSTopDomainItem(BaseModel):
+    """Single top permitted or blocked domain entry returned by Pi-hole."""
+
+    domain: str
+    count: int = Field(..., ge=0)
+
+
+class DNSTopDomainsResponse(BaseModel):
+    """Combined top permitted and blocked domain rankings."""
+
+    permitted: List[DNSTopDomainItem]
+    blocked: List[DNSTopDomainItem]
+    limit: int = Field(..., ge=1, le=100)
+
+
 class DNSToggleRequest(BaseModel):
     """Payload to enable, disable, or temporarily pause DNS filtering."""
 
