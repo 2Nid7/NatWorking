@@ -6,9 +6,12 @@ from datetime import datetime, timezone
 from typing import Dict, List, Literal, Optional
 from unittest.mock import AsyncMock, patch
 import uuid
+from fastapi import FastAPI
 import httpx
+from starlette.requests import Request
 
 from app.api.deps import require_admin
+from app.api.v1 import dns as dns_module
 from app.api.v1.dns import get_dns_provider
 from app.db.session import get_db_session
 from app.integrations.pihole.base import (
@@ -289,3 +292,49 @@ async def test_dns_status_returns_503_when_pihole_unreachable() -> None:
         assert health_res.json()["status"] == "unreachable"
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_get_dns_provider_resolves_app_state_and_falls_back_to_module_singleton() -> None:
+    """`get_dns_provider` prefers `app.state.pihole_adapter` and falls back cleanly."""
+    scoped_provider = FakeDNSProvider()
+    global_sentinel = FakeDNSProvider()
+
+    app_with_state = FastAPI()
+    app_with_state.state.pihole_adapter = scoped_provider
+    scoped_request = Request({"type": "http", "app": app_with_state, "headers": []})
+
+    app_without_state = FastAPI()
+    fallback_request = Request({"type": "http", "app": app_without_state, "headers": []})
+
+    with patch.object(dns_module, "pihole_adapter", global_sentinel):
+        assert get_dns_provider(scoped_request) is scoped_provider
+        assert get_dns_provider(fallback_request) is global_sentinel
+
+        app_with_state.state.pihole_adapter = None
+        assert get_dns_provider(scoped_request) is global_sentinel
+
+
+async def test_dns_routes_and_overrides_work_with_isolated_app_state() -> None:
+    """Isolated apps use `app.state.pihole_adapter` while zero-arg overrides still win."""
+    scoped_provider = FakeDNSProvider()
+    override_provider = FakeDNSProvider(fail_connection=True)
+
+    isolated_app = FastAPI()
+    isolated_app.include_router(dns_module.router, prefix="/api/v1")
+    isolated_app.state.pihole_adapter = scoped_provider
+    isolated_app.dependency_overrides[require_admin] = _fake_admin_user
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=isolated_app), base_url="http://test"
+    ) as client:
+        scoped_res = await client.get("/api/v1/dns/health")
+        assert scoped_res.status_code == 200
+        assert scoped_res.json() == {"status": "connected", "engine": "pihole_v6"}
+
+        isolated_app.dependency_overrides[get_dns_provider] = lambda: override_provider
+        try:
+            override_res = await client.get("/api/v1/dns/health")
+            assert override_res.status_code == 200
+            assert override_res.json() == {"status": "unreachable", "engine": "pihole_v6"}
+        finally:
+            isolated_app.dependency_overrides.clear()

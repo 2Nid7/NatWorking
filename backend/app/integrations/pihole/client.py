@@ -1378,10 +1378,27 @@ class PiholeV6Adapter(DNSProvider):
         return lines[-1] if lines else "Gravity update completed."
 
     async def terminate_session(self) -> None:
-        """Terminate the cached Pi-hole session cleanly via `DELETE /api/auth`."""
+        """
+        Terminate the cached Pi-hole session cleanly via `DELETE /api/auth`.
+
+        Sending an explicit logout frees the server-side session slot in Pi-hole
+        instead of leaving stale sessions active until timeout. If the underlying
+        `httpx.AsyncClient` is already closed, the HTTP request is skipped because
+        a closed client rejects new requests with `RuntimeError`.
+        """
         async with self._auth_lock:
             if not self._sid or not self._csrf:
+                # Discard any partial token state and skip logout when no active session exists
+                self._sid = None
+                self._csrf = None
                 return
+
+            if self._client.is_closed:
+                # A closed httpx.AsyncClient cannot send HTTP requests; clear local tokens only
+                self._sid = None
+                self._csrf = None
+                return
+
             try:
                 await self._client.delete(
                     "/api/auth",
@@ -1391,13 +1408,29 @@ class PiholeV6Adapter(DNSProvider):
                 # Best-effort logout during shutdown; ignore transient transport errors
                 pass
             finally:
+                # Always discard cached credentials so subsequent calls never reuse a dead SID/CSRF
                 self._sid = None
                 self._csrf = None
 
     async def close(self) -> None:
-        """Terminate any active session and close the `httpx.AsyncClient` pool."""
-        await self.terminate_session()
-        await self._client.aclose()
+        """
+        Terminate any active Pi-hole session and close the `httpx.AsyncClient` pool.
+
+        Runs `aclose()` inside a `finally` block so pooled sockets are still
+        released even if session termination raises an unexpected error. Repeated
+        calls remain safe because `terminate_session()` clears and skips absent
+        tokens and `httpx.AsyncClient.aclose()` is idempotent once closed.
+        """
+        try:
+            await self.terminate_session()
+        finally:
+            try:
+                # Close transport connections even if terminate_session() raised unexpectedly
+                await self._client.aclose()
+            finally:
+                # Ensure no stale auth tokens remain if terminate_session was mocked or failed early
+                self._sid = None
+                self._csrf = None
 
 
 # Shared singleton Pi-hole adapter configured from environment variables

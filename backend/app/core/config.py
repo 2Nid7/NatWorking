@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     COOKIE_SECURE: bool = False
     INITIAL_ADMIN_USERNAME: str = "admin"
+    INITIAL_ADMIN_EMAIL: Optional[str] = None
     INITIAL_ADMIN_PASSWORD: str = Field(default="", repr=False)
 
     # PostgreSQL connection settings (credentials must come from .env)
@@ -150,6 +151,11 @@ class Settings(BaseSettings):
                 f"Configuration error: APP_ENV must be one of ({allowed_list})."
             )
         in_prod = self.APP_ENV == "production"
+
+        # Normalize blank or whitespace-only INITIAL_ADMIN_EMAIL from .env/env vars to None
+        # so empty env values match an omitted optional email cleanly.
+        if self.INITIAL_ADMIN_EMAIL is not None:
+            self.INITIAL_ADMIN_EMAIL = self.INITIAL_ADMIN_EMAIL.strip() or None
 
         # Predictable defaults prevent accidental exposure of API docs or dev origins in prod.
         if self.SERVE_FRONTEND is None:

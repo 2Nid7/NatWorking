@@ -9,7 +9,7 @@ block/allow domain rules while committing PostgreSQL audit logs safely.
 
 import logging
 from typing import Any, Dict, Optional, Union
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
@@ -45,9 +45,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/dns", tags=["DNS Filtering"])
 
 
-def get_dns_provider() -> DNSProvider:
-    """FastAPI dependency returning the configured DNS engine adapter."""
-    return pihole_adapter
+def get_dns_provider(request: Request) -> DNSProvider:
+    """
+    FastAPI dependency returning the active DNS engine adapter (`DNSProvider`).
+
+    Prefers an application-scoped adapter stored on
+    `request.app.state.pihole_adapter` so isolated FastAPI instances own
+    independent HTTP client pools, and falls back to the module-level
+    `pihole_adapter` singleton when `app.state` has not been populated.
+    """
+    # Resolve app.state defensively without creating, caching, or mutating adapters
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    scoped_adapter: Optional[DNSProvider] = getattr(app_state, "pihole_adapter", None)
+    return scoped_adapter if scoped_adapter is not None else pihole_adapter
 
 
 def get_dns_service(provider: DNSProvider = Depends(get_dns_provider)) -> DNSService:

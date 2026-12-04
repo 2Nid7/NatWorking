@@ -16,6 +16,7 @@ Covers all 10 core integration scenarios:
 
 from datetime import datetime, timedelta, timezone
 import json
+from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
@@ -576,3 +577,178 @@ async def test_pihole_adapter_queries_legacy_caller_signature_compatible() -> No
     assert page.queries[0].timestamp == datetime.fromtimestamp(
         1795883588, tz=timezone.utc
     )
+
+
+async def test_pihole_adapter_close_terminates_session_and_closes_http_client() -> None:
+    """Normal close sends DELETE /api/auth, clears tokens, and awaits client.aclose()."""
+    delete_called = False
+    aclose_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal delete_called
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            assert request.headers["X-FTL-SID"] == "sid-normal"
+            assert request.headers["X-FTL-CSRF"] == "csrf-normal"
+            delete_called = True
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+    adapter._sid = "sid-normal"
+    adapter._csrf = "csrf-normal"
+
+    original_aclose = adapter._client.aclose
+
+    async def spy_aclose() -> None:
+        nonlocal aclose_calls
+        aclose_calls += 1
+        await original_aclose()
+
+    with patch.object(adapter._client, "aclose", side_effect=spy_aclose):
+        await adapter.close()
+
+    assert delete_called is True
+    assert aclose_calls == 1
+    assert adapter._client.is_closed is True
+    assert adapter._sid is None
+    assert adapter._csrf is None
+
+
+async def test_pihole_adapter_close_runs_aclose_when_terminate_session_raises() -> None:
+    """Unexpected RuntimeError in terminate_session still closes client and propagates."""
+    aclose_calls = 0
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(lambda _request: httpx.Response(204)),
+    )
+    adapter._sid = "sid-err"
+    adapter._csrf = "csrf-err"
+
+    original_aclose = adapter._client.aclose
+
+    async def spy_aclose() -> None:
+        nonlocal aclose_calls
+        aclose_calls += 1
+        await original_aclose()
+
+    with (
+        patch.object(
+            adapter,
+            "terminate_session",
+            new=AsyncMock(side_effect=RuntimeError("unexpected logout crash")),
+        ),
+        patch.object(adapter._client, "aclose", side_effect=spy_aclose),
+        pytest.raises(RuntimeError, match="unexpected logout crash"),
+    ):
+        await adapter.close()
+
+    assert aclose_calls == 1
+    assert adapter._client.is_closed is True
+    assert adapter._sid is None
+    assert adapter._csrf is None
+
+
+async def test_pihole_adapter_terminate_session_skips_http_when_client_closed() -> None:
+    """Already-closed HTTP client skips DELETE /api/auth and clears auth state."""
+    delete_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal delete_called
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            delete_called = True
+        return httpx.Response(204)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+    adapter._sid = "sid-stale"
+    adapter._csrf = "csrf-stale"
+
+    await adapter._client.aclose()
+    assert adapter._client.is_closed is True
+
+    await adapter.terminate_session()
+
+    assert delete_called is False
+    assert adapter._sid is None
+    assert adapter._csrf is None
+
+
+async def test_pihole_adapter_close_is_safe_when_called_repeatedly() -> None:
+    """Calling close() twice never raises, logs out once, and keeps aclose() safe."""
+    delete_calls = 0
+    aclose_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal delete_calls
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            delete_calls += 1
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    adapter._client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+    adapter._sid = "sid-repeat"
+    adapter._csrf = "csrf-repeat"
+
+    original_aclose = adapter._client.aclose
+
+    async def spy_aclose() -> None:
+        nonlocal aclose_calls
+        aclose_calls += 1
+        await original_aclose()
+
+    with patch.object(adapter._client, "aclose", side_effect=spy_aclose):
+        await adapter.close()
+        await adapter.close()
+
+    assert delete_calls == 1
+    assert aclose_calls == 2
+    assert adapter._client.is_closed is True
+    assert adapter._sid is None
+    assert adapter._csrf is None
+
+
+async def test_pihole_adapter_close_propagates_aclose_failure_without_stale_tokens() -> None:
+    """If client.aclose() raises, the error propagates and auth tokens are cleared."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = PiholeV6Adapter(base_url="http://pihole.local", api_password="secret")
+    mock_client = httpx.AsyncClient(
+        base_url="http://pihole.local",
+        transport=httpx.MockTransport(handler),
+    )
+    adapter._client = mock_client
+    adapter._sid = "sid-close-err"
+    adapter._csrf = "csrf-close-err"
+
+    try:
+        with (
+            patch.object(
+                mock_client,
+                "aclose",
+                new=AsyncMock(side_effect=OSError("transport close failure")),
+            ),
+            pytest.raises(OSError, match="transport close failure"),
+        ):
+            await adapter.close()
+
+        assert adapter._sid is None
+        assert adapter._csrf is None
+    finally:
+        await mock_client.aclose()
