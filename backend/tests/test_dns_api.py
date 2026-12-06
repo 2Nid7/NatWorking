@@ -2,15 +2,15 @@
 Automated API tests for `/api/v1/dns/*` endpoints (including JWT protection).
 """
 
-from datetime import datetime, timezone
-from typing import Dict, List, Literal, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Literal, Optional
 from unittest.mock import AsyncMock, patch
 import uuid
 from fastapi import FastAPI
 import httpx
 from starlette.requests import Request
 
-from app.api.deps import require_admin
+from app.api.deps import get_current_user, require_admin
 from app.api.v1 import dns as dns_module
 from app.api.v1.dns import get_dns_provider
 from app.db.session import get_db_session
@@ -40,6 +40,9 @@ class FakeDNSProvider(DNSProvider):
         self.rules: Dict[str, DNSDomainRule] = {}
         self.top_domains_calls: List[tuple[bool, int]] = []
         self.top_clients_calls: List[tuple[bool, int]] = []
+        self.queries_calls: List[Dict[str, Any]] = []
+        self.query_cursor: Optional[int] = None
+        self.query_earliest_timestamp: Optional[datetime] = None
 
     async def is_reachable(self) -> bool:
         return not self.fail_connection
@@ -109,6 +112,18 @@ class FakeDNSProvider(DNSProvider):
         until_ts: Optional[datetime] = None,
         cursor: Optional[int] = None,
     ) -> DNSQueryPage:
+        self.queries_calls.append(
+            {
+                "limit": limit,
+                "offset": offset,
+                "domain": domain,
+                "status": status,
+                "client_ip": client_ip,
+                "from_ts": from_ts,
+                "until_ts": until_ts,
+                "cursor": cursor,
+            }
+        )
         if self.fail_connection:
             raise PiholeConnectionError("Simulated offline Pi-hole")
         row = DNSQueryRecord(
@@ -121,7 +136,13 @@ class FakeDNSProvider(DNSProvider):
             client_name="localhost",
             reply_type="IP",
         )
-        return DNSQueryPage(queries=[row], total_records=1, filtered_records=1)
+        return DNSQueryPage(
+            queries=[row],
+            total_records=1,
+            filtered_records=1,
+            cursor=self.query_cursor,
+            earliest_timestamp=self.query_earliest_timestamp,
+        )
 
     async def list_domain_rules(
         self, rule_type: Literal["allow", "deny"]
@@ -463,6 +484,182 @@ async def test_dns_top_clients_endpoint_defaults_validation_and_error_mapping() 
                 fail_connection=True
             )
             err_res = await client.get("/api/v1/dns/top-clients")
+            assert err_res.status_code == 503
+            assert "Simulated offline Pi-hole" not in err_res.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_service_get_recent_queries_forwards_filters_and_metadata() -> None:
+    """`DNSService.get_recent_queries` forwards filters and maps cursor metadata."""
+    fake_provider = FakeDNSProvider()
+    earliest = datetime(2026, 12, 1, 8, 0, 0, tzinfo=timezone.utc)
+    fake_provider.query_cursor = 240
+    fake_provider.query_earliest_timestamp = earliest
+    service = DNSService(provider=fake_provider)
+
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    from_local = datetime(2026, 12, 1, 14, 0, 0, tzinfo=ist_tz)
+    until_utc = datetime(2026, 12, 1, 10, 30, 0, tzinfo=timezone.utc)
+
+    result = await service.get_recent_queries(
+        limit=25,
+        offset=50,
+        domain="tracker.example.test",
+        status="GRAVITY",
+        client_ip="192.168.1.44",
+        from_ts=from_local,
+        until_ts=until_utc,
+        cursor=235,
+    )
+
+    assert fake_provider.queries_calls == [
+        {
+            "limit": 25,
+            "offset": 50,
+            "domain": "tracker.example.test",
+            "status": "GRAVITY",
+            "client_ip": "192.168.1.44",
+            "from_ts": from_local,
+            "until_ts": until_utc,
+            "cursor": 235,
+        }
+    ]
+    assert result.cursor == 240
+    assert result.earliest_timestamp == earliest
+    assert result.limit == 25
+    assert result.offset == 50
+
+    fake_provider.query_cursor = None
+    fake_provider.query_earliest_timestamp = None
+    default_result = await service.get_recent_queries()
+    assert default_result.cursor is None
+    assert default_result.earliest_timestamp is None
+
+
+async def test_dns_queries_endpoint_filters_cursor_validation_and_error_mapping() -> None:
+    """`GET /api/v1/dns/queries` validates/forwards filters, preserves metadata, and enforces RBAC."""
+    fake_provider = FakeDNSProvider()
+    earliest = datetime(2026, 12, 1, 8, 15, 30, tzinfo=timezone.utc)
+    app.dependency_overrides[get_dns_provider] = lambda: fake_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Backward-compatible defaults: null cursor & earliest_timestamp
+            default_res = await client.get("/api/v1/dns/queries")
+            assert default_res.status_code == 200
+            default_body = default_res.json()
+            assert default_body["limit"] == 50
+            assert default_body["offset"] == 0
+            assert default_body["cursor"] is None
+            assert default_body["earliest_timestamp"] is None
+            assert fake_provider.queries_calls[-1] == {
+                "limit": 50,
+                "offset": 0,
+                "domain": None,
+                "status": None,
+                "client_ip": None,
+                "from_ts": None,
+                "until_ts": None,
+                "cursor": None,
+            }
+
+            # 2. Forward normalized IPv4 (whitespace stripped), aware datetimes, cursor, domain, status
+            fake_provider.query_cursor = 145
+            fake_provider.query_earliest_timestamp = earliest
+            ist_tz = timezone(timedelta(hours=5, minutes=30))
+            from_local = datetime(2026, 12, 1, 15, 30, 0, tzinfo=ist_tz)
+            until_utc = datetime(2026, 12, 1, 11, 0, 0, tzinfo=timezone.utc)
+
+            filtered_res = await client.get(
+                "/api/v1/dns/queries",
+                params={
+                    "limit": 25,
+                    "offset": 50,
+                    "domain": "tracker.example.test",
+                    "status": "GRAVITY",
+                    "client_ip": "  192.168.1.44  ",
+                    "from_ts": from_local.isoformat(),
+                    "until_ts": until_utc.isoformat(),
+                    "cursor": 140,
+                },
+            )
+            assert filtered_res.status_code == 200
+            filtered_body = filtered_res.json()
+            assert filtered_body["cursor"] == 145
+            assert filtered_body["earliest_timestamp"] == "2026-12-01T08:15:30Z"
+            assert filtered_body["limit"] == 25
+            assert filtered_body["offset"] == 50
+
+            forwarded = fake_provider.queries_calls[-1]
+            assert forwarded["limit"] == 25
+            assert forwarded["offset"] == 50
+            assert forwarded["domain"] == "tracker.example.test"
+            assert forwarded["status"] == "GRAVITY"
+            assert forwarded["client_ip"] == "192.168.1.44"
+            assert forwarded["from_ts"] == from_local
+            assert forwarded["from_ts"].utcoffset() == timedelta(hours=5, minutes=30)
+            assert forwarded["until_ts"] == until_utc
+            assert forwarded["until_ts"].utcoffset() == timedelta(0)
+            assert forwarded["cursor"] == 140
+
+            # 3. IPv6 whitespace stripping and canonical compression
+            ipv6_res = await client.get(
+                "/api/v1/dns/queries",
+                params={"client_ip": " 2001:0db8:0000:0000::0042 "},
+            )
+            assert ipv6_res.status_code == 200
+            assert fake_provider.queries_calls[-1]["client_ip"] == "2001:db8::42"
+
+            # 4. Explicit 422 validation errors without calling provider
+            calls_before_invalid = len(fake_provider.queries_calls)
+            invalid_requests = [
+                {"client_ip": "999.999.1.1"},
+                {"client_ip": "not-an-ip"},
+                {"client_ip": "2001:db8:::1"},
+                {"client_ip": "192.168.1.0/24"},
+                {"client_ip": ""},
+                {"client_ip": "   "},
+                {"from_ts": "2026-12-01T10:00:00"},
+                {"until_ts": "2026-12-01T11:00:00"},
+                {
+                    "from_ts": "2026-12-01T12:00:00Z",
+                    "until_ts": "2026-12-01T11:00:00Z",
+                },
+                {
+                    # 16:30+05:30 is 11:00 UTC > 10:30 UTC
+                    "from_ts": "2026-12-01T16:30:00+05:30",
+                    "until_ts": "2026-12-01T10:30:00Z",
+                },
+                {"cursor": -1},
+            ]
+            for bad_params in invalid_requests:
+                bad_res = await client.get("/api/v1/dns/queries", params=bad_params)
+                assert bad_res.status_code == 422, f"Expected 422 for {bad_params}"
+            assert len(fake_provider.queries_calls) == calls_before_invalid
+
+            # 5. Non-admin role is rejected with 403
+            app.dependency_overrides.pop(require_admin, None)
+            app.dependency_overrides[get_current_user] = lambda: User(
+                id=uuid.uuid4(),
+                username="viewer",
+                password_hash="hashed",
+                role="viewer",
+                is_active=True,
+                created_at=datetime.now(timezone.utc),
+            )
+            forbidden_res = await client.get("/api/v1/dns/queries")
+            assert forbidden_res.status_code == 403
+
+            # 6. Offline Pi-hole maps cleanly to 503 without leaking internal detail
+            app.dependency_overrides.pop(get_current_user, None)
+            app.dependency_overrides[require_admin] = _fake_admin_user
+            app.dependency_overrides[get_dns_provider] = lambda: FakeDNSProvider(
+                fail_connection=True
+            )
+            err_res = await client.get("/api/v1/dns/queries")
             assert err_res.status_code == 503
             assert "Simulated offline Pi-hole" not in err_res.text
     finally:

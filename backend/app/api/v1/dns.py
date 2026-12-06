@@ -7,12 +7,14 @@ enable/disable/pause filtering, trigger Gravity updates, and manage exact
 block/allow domain rules while committing PostgreSQL audit logs safely.
 """
 
+from datetime import datetime
 import logging
 from typing import Any, Dict, Optional, Union
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
+from app.core.network_validators import normalize_and_validate_ip
 from app.db.session import get_db_session
 from app.integrations.pihole.base import DNSProvider, DNSQueryRecord
 from app.integrations.pihole.client import pihole_adapter
@@ -102,6 +104,48 @@ def _validate_path_domain(domain: str) -> str:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+
+
+def _validate_client_ip_filter(client_ip: Optional[str]) -> Optional[str]:
+    """
+    Validate and normalize an optional `client_ip` filter parameter.
+
+    Reuses `normalize_and_validate_ip` so surrounding whitespace is stripped,
+    IPv6 addresses are compressed consistently, and invalid or blank values are
+    rejected explicitly with HTTP 422 before hitting the DNS service.
+    """
+    if client_ip is None:
+        return None
+    try:
+        normalized_ip, _ = normalize_and_validate_ip(client_ip)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    return normalized_ip
+
+
+def _validate_aware_datetime(
+    value: Optional[datetime], field_name: str
+) -> Optional[datetime]:
+    """
+    Validate that an optional datetime filter includes explicit timezone info.
+
+    Preserves the caller's timezone-aware `datetime` instead of assuming local
+    server time, and rejects naive datetimes with HTTP 422.
+    """
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"{field_name} must be timezone-aware (UTC or explicit offset); "
+                "naive datetimes are not allowed."
+            ),
+        )
+    return value
 
 
 async def _commit_dns_audit(
@@ -229,23 +273,45 @@ async def list_dns_queries(
     offset: int = Query(default=0, ge=0),
     domain: Optional[str] = Query(default=None, max_length=253),
     query_status: Optional[str] = Query(default=None, alias="status", max_length=40),
+    client_ip: Optional[str] = Query(default=None, max_length=64),
+    from_ts: Optional[datetime] = Query(default=None),
+    until_ts: Optional[datetime] = Query(default=None),
+    cursor: Optional[int] = Query(default=None, ge=0),
     include_attribution: bool = Query(default=False),
     _admin: User = Depends(require_admin),
     service: DNSService = Depends(get_dns_service),
     activity_service: DeviceActivityService = Depends(get_dns_activity_service),
 ) -> Union[DNSAttributedQueryListResponse, DNSQueryListResponse]:
     """
-    Retrieve paginated recent DNS queries with optional domain/status filters.
+    Retrieve paginated recent DNS queries with optional filters and cursor metadata.
 
     Preserves exact legacy `DNSQueryListResponse` shape when `include_attribution=false`
     (default), and enriches queries via `DeviceActivityService` when `true`.
     """
+    # Validate and normalize optional filter inputs explicitly at the API boundary.
+    validated_client_ip = _validate_client_ip_filter(client_ip)
+    validated_from_ts = _validate_aware_datetime(from_ts, "from_ts")
+    validated_until_ts = _validate_aware_datetime(until_ts, "until_ts")
+    if (
+        validated_from_ts is not None
+        and validated_until_ts is not None
+        and validated_from_ts > validated_until_ts
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="from_ts must be earlier than or equal to until_ts.",
+        )
+
     try:
         raw_page = await service.get_recent_queries(
             limit=limit,
             offset=offset,
             domain=domain,
             status=query_status,
+            client_ip=validated_client_ip,
+            from_ts=validated_from_ts,
+            until_ts=validated_until_ts,
+            cursor=cursor,
         )
     except PiholeError as exc:
         raise _map_pihole_error(exc) from exc
@@ -294,6 +360,8 @@ async def list_dns_queries(
         filtered_records=raw_page.filtered_records,
         limit=raw_page.limit,
         offset=raw_page.offset,
+        cursor=raw_page.cursor,
+        earliest_timestamp=raw_page.earliest_timestamp,
     )
 
 

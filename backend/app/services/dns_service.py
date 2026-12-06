@@ -6,6 +6,7 @@ response schemas, keeping HTTP routes concise and focused on request handling.
 """
 
 import asyncio
+from datetime import datetime
 from typing import Literal, Optional
 
 from app.integrations.pihole.base import DNSProvider
@@ -132,13 +133,24 @@ class DNSService:
         offset: int = 0,
         domain: Optional[str] = None,
         status: Optional[str] = None,
+        client_ip: Optional[str] = None,
+        from_ts: Optional[datetime] = None,
+        until_ts: Optional[datetime] = None,
+        cursor: Optional[int] = None,
     ) -> DNSQueryListResponse:
-        """Retrieve paginated recent DNS queries with optional domain/status filter."""
+        """
+        Retrieve paginated recent DNS queries with optional filters and cursor metadata.
+        """
+        # Forward all validated filter and pagination options to the DNS provider.
         page = await self._provider.get_recent_queries(
             limit=limit,
             offset=offset,
             domain=domain,
             status=status,
+            client_ip=client_ip,
+            from_ts=from_ts,
+            until_ts=until_ts,
+            cursor=cursor,
         )
         return DNSQueryListResponse(
             queries=[
@@ -158,6 +170,8 @@ class DNSService:
             filtered_records=page.filtered_records,
             limit=limit,
             offset=offset,
+            cursor=page.cursor,
+            earliest_timestamp=page.earliest_timestamp,
         )
 
     async def set_blocking(

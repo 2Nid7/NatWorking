@@ -328,9 +328,17 @@ async def test_device_stats_endpoint_auth_defaults_custom_window_and_errors() ->
 class _MultiClientFakeDNSProvider(FakeDNSProvider):
     """Test provider yielding attributed, infrastructure, unregistered, and ambiguous queries."""
 
-    def __init__(self, records: List[DNSQueryRecord]) -> None:
+    def __init__(
+        self,
+        records: List[DNSQueryRecord],
+        cursor: Optional[int] = None,
+        earliest_timestamp: Optional[datetime] = None,
+    ) -> None:
         super().__init__()
         self._records = records
+        self._cursor = cursor
+        self._earliest_timestamp = earliest_timestamp
+        self.recorded_calls: List[dict] = []
 
     async def get_recent_queries(
         self,
@@ -343,10 +351,24 @@ class _MultiClientFakeDNSProvider(FakeDNSProvider):
         until_ts: Optional[datetime] = None,
         cursor: Optional[int] = None,
     ) -> DNSQueryPage:
+        self.recorded_calls.append(
+            {
+                "limit": limit,
+                "offset": offset,
+                "domain": domain,
+                "status": status,
+                "client_ip": client_ip,
+                "from_ts": from_ts,
+                "until_ts": until_ts,
+                "cursor": cursor,
+            }
+        )
         return DNSQueryPage(
             queries=self._records,
             total_records=len(self._records),
             filtered_records=len(self._records),
+            cursor=self._cursor,
+            earliest_timestamp=self._earliest_timestamp,
         )
 
 
@@ -450,6 +472,8 @@ async def test_global_dns_queries_optional_attribution_backward_compatible() -> 
             default_res = await client.get("/api/v1/dns/queries?limit=10&offset=0")
             assert default_res.status_code == 200
             default_body = default_res.json()
+            assert default_body["cursor"] is None
+            assert default_body["earliest_timestamp"] is None
             assert "attribution_status" not in default_body["queries"][0]
             assert set(default_body["queries"][0].keys()) == {
                 "query_id",
@@ -473,6 +497,8 @@ async def test_global_dns_queries_optional_attribution_backward_compatible() -> 
             enriched_res = await client.get("/api/v1/dns/queries?include_attribution=true")
             assert enriched_res.status_code == 200
             enriched_body = enriched_res.json()
+            assert enriched_body["cursor"] is None
+            assert enriched_body["earliest_timestamp"] is None
             mock_activity.attribute_queries.assert_awaited_once()
 
             items = enriched_body["queries"]
@@ -507,5 +533,82 @@ async def test_global_dns_queries_optional_attribution_backward_compatible() -> 
             err_res = await client.get("/api/v1/dns/queries?include_attribution=true")
             assert err_res.status_code == 500
             assert "db-secret-connection-failed" not in err_res.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_global_dns_queries_attribution_preserves_cursor_metadata_and_filters() -> None:
+    """`include_attribution=true` preserves filters, `cursor`, and `earliest_timestamp`."""
+    t_now = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    t_earliest = datetime(2026, 11, 29, 4, 0, tzinfo=timezone.utc)
+    records = [
+        DNSQueryRecord(10, t_now, "app.example", "A", "FORWARDED", "192.168.1.50", "tv.lan", "IP"),
+    ]
+    fake_provider = _MultiClientFakeDNSProvider(
+        records=records,
+        cursor=88,
+        earliest_timestamp=t_earliest,
+    )
+    dev_tv = uuid.uuid4()
+    mock_activity = MagicMock(spec=DeviceActivityService)
+    mock_activity.attribute_queries = AsyncMock(
+        return_value=[
+            AttributedDNSQuery(
+                query_id=10,
+                timestamp=t_now,
+                domain="app.example",
+                query_type="A",
+                status="FORWARDED",
+                client_ip="192.168.1.50",
+                client_name="tv.lan",
+                reply_type="IP",
+                attribution_status=AttributionStatus.ATTRIBUTED,
+                attribution_reason="matched_ip_ownership_window",
+                matched_ip="192.168.1.50",
+                device=AttributedDeviceSummary(
+                    id=dev_tv,
+                    name="Living Room TV",
+                    hostname="tv.lan",
+                    device_type=DeviceType.SMART_TV,
+                    status=DeviceStatus.ACTIVE,
+                ),
+            )
+        ]
+    )
+
+    app.dependency_overrides[require_admin] = lambda: _make_user("admin")
+    app.dependency_overrides[get_dns_provider] = lambda: fake_provider
+    app.dependency_overrides[get_dns_activity_service] = lambda: mock_activity
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            res = await client.get(
+                "/api/v1/dns/queries",
+                params={
+                    "include_attribution": "true",
+                    "client_ip": " 192.168.1.50 ",
+                    "from_ts": "2026-11-30T09:00:00Z",
+                    "until_ts": "2026-11-30T11:00:00Z",
+                    "cursor": 80,
+                },
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["cursor"] == 88
+            assert body["earliest_timestamp"] == "2026-11-29T04:00:00Z"
+            assert body["total_records"] == 1
+            assert body["filtered_records"] == 1
+            assert body["queries"][0]["attribution_status"] == "attributed"
+            assert body["queries"][0]["device"]["id"] == str(dev_tv)
+
+            assert fake_provider.recorded_calls[-1]["client_ip"] == "192.168.1.50"
+            assert fake_provider.recorded_calls[-1]["cursor"] == 80
+            assert fake_provider.recorded_calls[-1]["from_ts"] == datetime(
+                2026, 11, 30, 9, 0, tzinfo=timezone.utc
+            )
+            assert fake_provider.recorded_calls[-1]["until_ts"] == datetime(
+                2026, 11, 30, 11, 0, tzinfo=timezone.utc
+            )
     finally:
         app.dependency_overrides.clear()

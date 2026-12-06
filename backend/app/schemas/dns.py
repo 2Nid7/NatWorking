@@ -140,6 +140,8 @@ class DNSQueryListResponse(BaseModel):
     filtered_records: int
     limit: int
     offset: int
+    cursor: Optional[int] = None
+    earliest_timestamp: Optional[datetime] = None
 
 
 class DNSAttributedQueryListResponse(BaseModel):
@@ -152,6 +154,8 @@ class DNSAttributedQueryListResponse(BaseModel):
     filtered_records: int
     limit: int
     offset: int
+    cursor: Optional[int] = None
+    earliest_timestamp: Optional[datetime] = None
 
 
 class DomainRuleRequest(BaseModel):
