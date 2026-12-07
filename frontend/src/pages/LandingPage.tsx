@@ -6,6 +6,7 @@ import {
 } from "../api/dnsApi";
 import { fetchHealthStatus } from "../api/healthApi";
 import { DnsControlPanel } from "../components/DnsControlPanel";
+import { DnsQueryLogSection } from "../components/DnsQueryLogSection";
 import { StatusCard } from "../components/StatusCard";
 import { useAuth } from "../context/AuthContext";
 import type { DNSStatusResponse } from "../types/dns";
@@ -165,6 +166,8 @@ export const LandingPage: React.FC = () => {
         onToggle={handleToggle}
         onRefreshGravity={handleRefreshGravity}
       />
+
+      <DnsQueryLogSection />
 
       <section className="section">
         <h2>Upcoming Architecture Modules</h2>

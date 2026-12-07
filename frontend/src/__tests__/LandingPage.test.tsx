@@ -48,6 +48,27 @@ describe("LANShield Auth and Dashboard", () => {
       active_clients: 2,
     });
 
+    const queriesSpy = vi.spyOn(dnsApi, "fetchDnsQueries").mockResolvedValue({
+      queries: [
+        {
+          query_id: 1,
+          timestamp: "2026-12-06T12:00:00Z",
+          domain: "telemetry.example.com",
+          query_type: "A",
+          status: "GRAVITY",
+          client_ip: "192.168.1.50",
+          client_name: "living-room-tv",
+          reply_type: "NULL",
+        },
+      ],
+      total_records: 1,
+      filtered_records: 1,
+      limit: 50,
+      offset: 0,
+      cursor: 1,
+      earliest_timestamp: "2026-12-06T11:00:00Z",
+    });
+
     const toggleSpy = vi.spyOn(dnsApi, "toggleDnsBlocking").mockResolvedValue({
       enabled: false,
       status: "disabled",
@@ -82,8 +103,10 @@ describe("LANShield Auth and Dashboard", () => {
       });
       expect(screen.getByRole("heading", { name: "LANShield" })).toBeInTheDocument();
       expect(screen.getByText("81,677")).toBeInTheDocument();
+      expect(screen.getByText("telemetry.example.com")).toBeInTheDocument();
     });
 
+    const queryCallsBeforeToggle = queriesSpy.mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Pause 5 Min" }));
 
     await waitFor(() => {
@@ -93,5 +116,6 @@ describe("LANShield Auth and Dashboard", () => {
       });
       expect(screen.getByText("Paused / Disabled")).toBeInTheDocument();
     });
+    expect(queriesSpy.mock.calls.length).toBe(queryCallsBeforeToggle);
   });
 });
