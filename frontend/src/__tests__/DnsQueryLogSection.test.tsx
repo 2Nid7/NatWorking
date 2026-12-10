@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../api/client";
 import * as dnsApi from "../api/dnsApi";
 import { DnsQueryLogSection } from "../components/DnsQueryLogSection";
-import type { DNSQueryEntry, DNSQueryListResponse } from "../types/dns";
+import type { DNSQueryEntry, DNSQueryListResponse, DomainRule } from "../types/dns";
 
 function makeQuery(overrides: Partial<DNSQueryEntry> = {}): DNSQueryEntry {
   return {
@@ -425,5 +426,134 @@ describe("DnsQueryLogSection", () => {
       expect(screen.getByText("fresh.example")).toBeInTheDocument();
       expect(screen.queryByText("stale.example")).not.toBeInTheDocument();
     });
+  });
+
+  it("supports quick Block and Allow actions with confirmation, duplicate guard, and parent callback", async () => {
+    let resolveBlock!: (value: DomainRule) => void;
+    const onDomainRuleChanged = vi.fn();
+
+    vi.spyOn(dnsApi, "fetchDnsQueries").mockResolvedValue(
+      makePage({
+        total_records: 3,
+        filtered_records: 3,
+        queries: [
+          makeQuery({ query_id: 1, domain: "tracker.example.net", status: "FORWARDED" }),
+          makeQuery({ query_id: 2, domain: "safe.example.org", status: "GRAVITY" }),
+          makeQuery({ query_id: 3, domain: "unknown", status: "UNKNOWN" }),
+        ],
+      })
+    );
+
+    const addRuleSpy = vi
+      .spyOn(dnsApi, "addDomainRule")
+      .mockImplementationOnce(
+        () =>
+          new Promise<DomainRule>((resolve) => {
+            resolveBlock = resolve;
+          })
+      )
+      .mockResolvedValueOnce({
+        domain: "safe.example.org",
+        rule_type: "allow",
+        kind: "exact",
+        comment: null,
+        enabled: true,
+      });
+
+    render(<DnsQueryLogSection onDomainRuleChanged={onDomainRuleChanged} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("tracker.example.net")).toBeInTheDocument();
+    });
+
+    // Invalid/placeholder domain does not expose Block/Allow controls
+    const unknownRow = screen.getByText("unknown").closest("tr") as HTMLElement;
+    expect(within(unknownRow).queryByRole("button", { name: /^Block/ })).not.toBeInTheDocument();
+
+    // Cancel quick Block -> no API call, no parent callback
+    fireEvent.click(screen.getByRole("button", { name: "Block tracker.example.net" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Cancel block tracker.example.net" })
+    );
+    expect(addRuleSpy).not.toHaveBeenCalled();
+    expect(onDomainRuleChanged).not.toHaveBeenCalled();
+
+    // Confirm quick Block + guard duplicate click while running
+    fireEvent.click(screen.getByRole("button", { name: "Block tracker.example.net" }));
+    const confirmBlockBtn = screen.getByRole("button", {
+      name: "Confirm block tracker.example.net",
+    });
+    fireEvent.click(confirmBlockBtn);
+    expect(confirmBlockBtn).toBeDisabled();
+    expect(confirmBlockBtn).toHaveTextContent("Saving...");
+    fireEvent.click(confirmBlockBtn);
+
+    expect(addRuleSpy).toHaveBeenCalledTimes(1);
+    expect(addRuleSpy).toHaveBeenCalledWith("block", {
+      domain: "tracker.example.net",
+    });
+
+    resolveBlock({
+      domain: "tracker.example.net",
+      rule_type: "deny",
+      kind: "exact",
+      comment: null,
+      enabled: true,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent(
+        'Added "tracker.example.net" to the blocklist.'
+      );
+    });
+    expect(onDomainRuleChanged).toHaveBeenCalledTimes(1);
+
+    // Confirm quick Allow -> calls allow endpoint and notifies parent
+    fireEvent.click(screen.getByRole("button", { name: "Allow safe.example.org" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm allow safe.example.org" })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent(
+        'Added "safe.example.org" to the allowlist.'
+      );
+    });
+    expect(addRuleSpy).toHaveBeenNthCalledWith(2, "allow", {
+      domain: "safe.example.org",
+    });
+    expect(onDomainRuleChanged).toHaveBeenCalledTimes(2);
+  });
+
+  it("displays ApiError and does not notify parent when a quick action fails", async () => {
+    const onDomainRuleChanged = vi.fn();
+
+    vi.spyOn(dnsApi, "fetchDnsQueries").mockResolvedValue(
+      makePage({
+        queries: [makeQuery({ query_id: 1, domain: "fail.example.test" })],
+      })
+    );
+    vi.spyOn(dnsApi, "addDomainRule").mockRejectedValueOnce(
+      new ApiError(502, "Pi-hole domain POST /api/domains/deny/exact failed: Already exists")
+    );
+
+    render(<DnsQueryLogSection onDomainRuleChanged={onDomainRuleChanged} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("fail.example.test")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Block fail.example.test" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm block fail.example.test" })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Quick rule error: Pi-hole domain POST /api/domains/deny/exact failed: Already exists"
+      );
+    });
+    expect(onDomainRuleChanged).not.toHaveBeenCalled();
+    expect(screen.getByText("fail.example.test")).toBeInTheDocument();
   });
 });

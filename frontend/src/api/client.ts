@@ -75,5 +75,10 @@ export async function apiRequest<T>(path: string, options?: RequestInit): Promis
     throw new ApiError(response.status, message);
   }
 
+  // HTTP 204/205 responses have no body, so skip `.json()` parsing cleanly
+  if (response.status === 204 || response.status === 205) {
+    return undefined as T;
+  }
+
   return (await response.json()) as T;
 }

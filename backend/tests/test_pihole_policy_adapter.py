@@ -15,7 +15,11 @@ import pytest
 
 from app.integrations.pihole.base import DNSDomainRule
 from app.integrations.pihole.client import PiholeV6Adapter
-from app.integrations.pihole.exceptions import PiholeConnectionError, PiholeError
+from app.integrations.pihole.exceptions import (
+    PiholeConnectionError,
+    PiholeError,
+    PiholeNotFoundError,
+)
 
 
 def _make_mock_adapter(
@@ -353,6 +357,13 @@ async def test_pihole_lists_crud_type_query_param_and_put_preservation() -> None
         assert updated.groups == [3]
 
         assert await adapter.delete_filter_list(list_url, list_type="block") is True
+
+        with pytest.raises(PiholeNotFoundError):
+            await adapter.update_filter_list(
+                "https://missing.example.test/list.txt",
+                list_type="block",
+                enabled=False,
+            )
     finally:
         await adapter.close()
 
@@ -490,6 +501,9 @@ async def test_pihole_domain_rules_exact_regex_and_group_scoping() -> None:
         assert updated.comment == "Keep comment" and updated.groups == [2, 4]
 
         assert await adapter.remove_domain_rule(r"^ads\..*\.example\.com$", "deny", kind="regex") is True
+
+        with pytest.raises(PiholeNotFoundError):
+            await adapter.update_domain_rule("missing.example.com", "deny", enabled=False)
     finally:
         await adapter.close()
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchDnsStatus,
   refreshGravity,
@@ -6,7 +6,10 @@ import {
 } from "../api/dnsApi";
 import { fetchHealthStatus } from "../api/healthApi";
 import { DnsControlPanel } from "../components/DnsControlPanel";
+import { DnsDomainRulesSection } from "../components/DnsDomainRulesSection";
+import { DnsFilterListsSection } from "../components/DnsFilterListsSection";
 import { DnsQueryLogSection } from "../components/DnsQueryLogSection";
+import { DnsStatisticsSection } from "../components/DnsStatisticsSection";
 import { StatusCard } from "../components/StatusCard";
 import { useAuth } from "../context/AuthContext";
 import type { DNSStatusResponse } from "../types/dns";
@@ -18,6 +21,7 @@ import type { HealthResponse } from "../types/health";
  * Queries `/api/v1/health` and `/api/v1/dns/status` from FastAPI to display
  * live PostgreSQL and Pi-hole connectivity along with DNS filtering controls.
  */
+
 export const LandingPage: React.FC = () => {
   const { user, logout } = useAuth();
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -26,7 +30,10 @@ export const LandingPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [dnsError, setDnsError] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
+  const busyRef = useRef<boolean>(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+  // Incremented after successful quick Block/Allow actions to refresh domain rules.
+  const [domainRuleRefreshKey, setDomainRuleRefreshKey] = useState<number>(0);
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -66,6 +73,10 @@ export const LandingPage: React.FC = () => {
   }, [loadDashboard]);
 
   async function handleToggle(enabled: boolean, durationSeconds?: number) {
+    if (busyRef.current) {
+      return;
+    }
+    busyRef.current = true;
     setBusy(true);
     setActionMessage(null);
     setDnsError(null);
@@ -79,17 +90,24 @@ export const LandingPage: React.FC = () => {
         enabled
           ? "DNS filtering enabled."
           : durationSeconds
-            ? `DNS filtering paused for ${Math.round(durationSeconds / 60)} minutes.`
+            ? durationSeconds === 3600
+              ? "DNS filtering paused for 1 hour."
+              : `DNS filtering paused for ${Math.round(durationSeconds / 60)} minutes.`
             : "DNS filtering disabled."
       );
     } catch (err) {
       setDnsError(err instanceof Error ? err.message : "Failed to toggle DNS filtering");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleRefreshGravity() {
+    if (busyRef.current) {
+      return;
+    }
+    busyRef.current = true;
     setBusy(true);
     setActionMessage(null);
     setDnsError(null);
@@ -101,9 +119,14 @@ export const LandingPage: React.FC = () => {
     } catch (err) {
       setDnsError(err instanceof Error ? err.message : "Gravity update failed");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
+
+  const handleDomainRuleChanged = useCallback(() => {
+    setDomainRuleRefreshKey((prev) => prev + 1);
+  }, []);
 
   const dbTone = health?.database === "connected" ? "ok" : "warn";
   const piholeTone = health?.pihole_integration === "connected" ? "ok" : "warn";
@@ -167,7 +190,13 @@ export const LandingPage: React.FC = () => {
         onRefreshGravity={handleRefreshGravity}
       />
 
-      <DnsQueryLogSection />
+      <DnsDomainRulesSection refreshTrigger={domainRuleRefreshKey} />
+
+      <DnsFilterListsSection />
+
+      <DnsStatisticsSection />
+
+      <DnsQueryLogSection onDomainRuleChanged={handleDomainRuleChanged} />
 
       <section className="section">
         <h2>Upcoming Architecture Modules</h2>

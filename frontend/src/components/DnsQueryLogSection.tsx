@@ -1,8 +1,38 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { fetchDnsQueries } from "../api/dnsApi";
-import type { AttributedDNSQuery, DNSQueryEntry } from "../types/dns";
+import { addDomainRule, fetchDnsQueries } from "../api/dnsApi";
+import type {
+  AttributedDNSQuery,
+  DNSQueryEntry,
+  DomainRuleRouteType,
+} from "../types/dns";
 
 export const DEFAULT_QUERY_LIMIT = 50;
+
+// Matches backend `validate_domain_value` rules without modifying the queried string.
+const EXACT_DOMAIN_PATTERN =
+  /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+
+function isActionableDomain(rawDomain: string): boolean {
+  const cleaned = rawDomain.trim();
+  if (!cleaned || cleaned.toLowerCase() === "unknown") {
+    return false;
+  }
+  const withoutTrailingDot = cleaned.endsWith(".")
+    ? cleaned.slice(0, -1)
+    : cleaned;
+  return EXACT_DOMAIN_PATTERN.test(withoutTrailingDot);
+}
+
+interface QuickActionState {
+  rowKey: string;
+  domain: string;
+  ruleType: DomainRuleRouteType;
+}
+
+interface DnsQueryLogSectionProps {
+  /** Invoked after a quick Block/Allow action succeeds so domain lists can refresh. */
+  onDomainRuleChanged?: () => void;
+}
 
 /**
  * Pi-hole v6 status values that indicate a query was blocked by filtering rules.
@@ -158,7 +188,9 @@ function formatTimestamp(rawTimestamp: string | null): string {
  * Supports server-side domain/status/client-IP filtering and offset pagination
  * with page-1 cursor pinning to prevent live query drift between pages.
  */
-export const DnsQueryLogSection: React.FC = () => {
+export const DnsQueryLogSection: React.FC<DnsQueryLogSectionProps> = ({
+  onDomainRuleChanged,
+}) => {
   const [queries, setQueries] = useState<Array<DNSQueryEntry | AttributedDNSQuery>>([]);
   const [totalRecords, setTotalRecords] = useState<number>(0);
   const [filteredRecords, setFilteredRecords] = useState<number>(0);
@@ -166,6 +198,17 @@ export const DnsQueryLogSection: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Quick Block/Allow inline confirmation, submission lock, and feedback
+  const [pendingQuickAction, setPendingQuickAction] =
+    useState<QuickActionState | null>(null);
+  const [submittingQuickAction, setSubmittingQuickAction] =
+    useState<QuickActionState | null>(null);
+  const [quickActionError, setQuickActionError] = useState<string | null>(null);
+  const [quickActionSuccess, setQuickActionSuccess] = useState<string | null>(
+    null
+  );
+  const quickActionInFlightRef = useRef<string | null>(null);
 
   // Separate draft form inputs from the currently active server-side filters.
   const [domainInput, setDomainInput] = useState<string>("");
@@ -259,6 +302,7 @@ export const DnsQueryLogSection: React.FC = () => {
     // Reset pagination and pinned snapshot cursor whenever filter criteria change.
     offsetHistoryRef.current = [];
     pinnedCursorRef.current = null;
+    setPendingQuickAction(null);
     setAppliedFilters(nextFilters);
 
     loadQueries({
@@ -275,6 +319,7 @@ export const DnsQueryLogSection: React.FC = () => {
     setClientIpInput("");
     offsetHistoryRef.current = [];
     pinnedCursorRef.current = null;
+    setPendingQuickAction(null);
     setAppliedFilters(EMPTY_FILTERS);
 
     loadQueries({
@@ -289,6 +334,9 @@ export const DnsQueryLogSection: React.FC = () => {
     // Refresh starts from the newest page and obtains a fresh cursor snapshot.
     offsetHistoryRef.current = [];
     pinnedCursorRef.current = null;
+    setPendingQuickAction(null);
+    setQuickActionError(null);
+    setQuickActionSuccess(null);
 
     loadQueries({
       targetOffset: 0,
@@ -303,6 +351,7 @@ export const DnsQueryLogSection: React.FC = () => {
       return;
     }
 
+    setPendingQuickAction(null);
     offsetHistoryRef.current = [...offsetHistoryRef.current, offset];
     const nextOffset = offset + queries.length;
 
@@ -319,6 +368,7 @@ export const DnsQueryLogSection: React.FC = () => {
       return;
     }
 
+    setPendingQuickAction(null);
     const previousHistory = [...offsetHistoryRef.current];
     const previousOffset =
       previousHistory.length > 0
@@ -332,6 +382,51 @@ export const DnsQueryLogSection: React.FC = () => {
       cursorToSend: pinnedCursorRef.current,
       resetCursorSnapshot: false,
     });
+  }
+
+  async function handleConfirmQuickAction(action: QuickActionState) {
+    const trimmedDomain = action.domain.trim();
+    const lockKey = `${action.ruleType}:${trimmedDomain.toLowerCase()}`;
+    if (quickActionInFlightRef.current !== null || !isActionableDomain(trimmedDomain)) {
+      return;
+    }
+
+    quickActionInFlightRef.current = lockKey;
+    setSubmittingQuickAction(action);
+    setQuickActionError(null);
+    setQuickActionSuccess(null);
+
+    try {
+      const created = await addDomainRule(action.ruleType, {
+        domain: trimmedDomain,
+      });
+      if (!isMountedRef.current) {
+        return;
+      }
+
+      setPendingQuickAction(null);
+      setQuickActionSuccess(
+        action.ruleType === "block"
+          ? `Added "${created.domain}" to the blocklist.`
+          : `Added "${created.domain}" to the allowlist.`
+      );
+      onDomainRuleChanged?.();
+    } catch (err) {
+      if (!isMountedRef.current) {
+        return;
+      }
+      setPendingQuickAction(null);
+      setQuickActionError(
+        err instanceof Error
+          ? err.message
+          : `Failed to ${action.ruleType} "${trimmedDomain}".`
+      );
+    } finally {
+      quickActionInFlightRef.current = null;
+      if (isMountedRef.current) {
+        setSubmittingQuickAction(null);
+      }
+    }
   }
 
   const hasActiveFilters = Boolean(
@@ -412,6 +507,18 @@ export const DnsQueryLogSection: React.FC = () => {
         </div>
       </form>
 
+      {quickActionSuccess && (
+        <div className="alert-info" role="status">
+          {quickActionSuccess}
+        </div>
+      )}
+
+      {quickActionError && (
+        <div className="alert-error" role="alert">
+          Quick rule error: {quickActionError}
+        </div>
+      )}
+
       {error && (
         <div className="alert-error" role="alert">
           DNS query log error: {error}
@@ -442,6 +549,9 @@ export const DnsQueryLogSection: React.FC = () => {
                 <th scope="col">Query Type</th>
                 <th scope="col">Client</th>
                 <th scope="col">Status</th>
+                <th scope="col" className="stats-cell-count">
+                  Actions
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -452,6 +562,10 @@ export const DnsQueryLogSection: React.FC = () => {
                   query.query_id !== null
                     ? `id-${query.query_id}-${index}`
                     : `row-${offset}-${index}-${query.domain}`;
+                const actionable = isActionableDomain(query.domain);
+                const isConfirming = pendingQuickAction?.rowKey === rowKey;
+                const isSubmittingAny = submittingQuickAction !== null;
+                const isSubmittingRow = submittingQuickAction?.rowKey === rowKey;
 
                 return (
                   <tr key={rowKey}>
@@ -485,6 +599,80 @@ export const DnsQueryLogSection: React.FC = () => {
                           </span>
                         )}
                       </div>
+                    </td>
+                    <td className="stats-cell-count">
+                      {!actionable ? (
+                        <span className="muted">—</span>
+                      ) : isConfirming && pendingQuickAction ? (
+                        <div className="rule-delete-confirm">
+                          <span className="muted rule-confirm-label">
+                            {pendingQuickAction.ruleType === "block"
+                              ? `Block ${query.domain}?`
+                              : `Allow ${query.domain}?`}
+                          </span>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${
+                              pendingQuickAction.ruleType === "block"
+                                ? "btn-warn"
+                                : "btn-primary"
+                            }`}
+                            disabled={isSubmittingAny}
+                            aria-label={`Confirm ${pendingQuickAction.ruleType} ${query.domain}`}
+                            onClick={() =>
+                              handleConfirmQuickAction(pendingQuickAction)
+                            }
+                          >
+                            {isSubmittingRow ? "Saving..." : "Confirm"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={isSubmittingAny}
+                            aria-label={`Cancel ${pendingQuickAction.ruleType} ${query.domain}`}
+                            onClick={() => setPendingQuickAction(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="rule-row-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={isSubmittingAny}
+                            aria-label={`Block ${query.domain}`}
+                            onClick={() => {
+                              setQuickActionError(null);
+                              setQuickActionSuccess(null);
+                              setPendingQuickAction({
+                                rowKey,
+                                domain: query.domain,
+                                ruleType: "block",
+                              });
+                            }}
+                          >
+                            Block
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={isSubmittingAny}
+                            aria-label={`Allow ${query.domain}`}
+                            onClick={() => {
+                              setQuickActionError(null);
+                              setQuickActionSuccess(null);
+                              setPendingQuickAction({
+                                rowKey,
+                                domain: query.domain,
+                                ruleType: "allow",
+                              });
+                            }}
+                          >
+                            Allow
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );

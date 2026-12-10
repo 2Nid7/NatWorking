@@ -2,8 +2,9 @@
 Automated API tests for `/api/v1/dns/*` endpoints (including JWT protection).
 """
 
+import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
 from unittest.mock import AsyncMock, patch
 import uuid
 from fastapi import FastAPI
@@ -15,6 +16,7 @@ from app.api.v1 import dns as dns_module
 from app.api.v1.dns import get_dns_provider
 from app.db.session import get_db_session
 from app.integrations.pihole.base import (
+    _UNSET,
     DNSBlockingState,
     DNSDomainRule,
     DNSProvider,
@@ -23,8 +25,13 @@ from app.integrations.pihole.base import (
     DNSSummaryStats,
     DNSTopClientEntry,
     DNSTopDomainEntry,
+    PiholeFilterList,
 )
-from app.integrations.pihole.exceptions import PiholeConnectionError
+from app.integrations.pihole.exceptions import (
+    PiholeAuthError,
+    PiholeConnectionError,
+    PiholeNotFoundError,
+)
 from app.main import app
 from app.models.user import User
 from app.services.dns_service import DNSService
@@ -33,11 +40,16 @@ from app.services.dns_service import DNSService
 class FakeDNSProvider(DNSProvider):
     """In-memory provider stub used strictly for FastAPI route unit testing."""
 
-    def __init__(self, fail_connection: bool = False) -> None:
+    def __init__(
+        self, fail_connection: bool = False, fail_auth: bool = False
+    ) -> None:
         self.enabled = True
         self.timer_seconds: Optional[int] = None
         self.fail_connection = fail_connection
+        self.fail_auth = fail_auth
         self.rules: Dict[str, DNSDomainRule] = {}
+        self.filter_lists: Dict[str, PiholeFilterList] = {}
+        self._next_filter_list_id = 1
         self.top_domains_calls: List[tuple[bool, int]] = []
         self.top_clients_calls: List[tuple[bool, int]] = []
         self.queries_calls: List[Dict[str, Any]] = []
@@ -175,6 +187,117 @@ class FakeDNSProvider(DNSProvider):
         if self.fail_connection:
             raise PiholeConnectionError("Simulated offline Pi-hole")
         return self.rules.pop(f"{rule_type}:{domain}", None) is not None
+
+    async def update_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        kind: Literal["exact", "regex"] = "exact",
+        groups: Optional[Sequence[int]] = None,
+        comment: Any = _UNSET,
+        enabled: Optional[bool] = None,
+        new_rule_type: Optional[Literal["allow", "deny"]] = None,
+        new_kind: Optional[Literal["exact", "regex"]] = None,
+    ) -> DNSDomainRule:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        if self.fail_auth:
+            raise PiholeAuthError("Simulated bad Pi-hole password")
+
+        key = f"{rule_type}:{domain}"
+        existing = self.rules.get(key)
+        if existing is None:
+            raise PiholeNotFoundError(
+                f"Pi-hole domain rule '{domain}' ({rule_type}/{kind}) was not found."
+            )
+
+        updated = DNSDomainRule(
+            domain=existing.domain,
+            rule_type=new_rule_type if new_rule_type is not None else existing.rule_type,
+            kind=new_kind if new_kind is not None else existing.kind,
+            comment=existing.comment if comment is _UNSET else comment,
+            enabled=bool(enabled) if enabled is not None else existing.enabled,
+            groups=list(groups) if groups is not None else list(existing.groups),
+        )
+        self.rules[key] = updated
+        return updated
+
+    async def list_filter_lists(
+        self, list_type: Optional[Literal["allow", "block"]] = None
+    ) -> List[PiholeFilterList]:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        if self.fail_auth:
+            raise PiholeAuthError("Simulated bad Pi-hole password")
+        items = list(self.filter_lists.values())
+        if list_type is not None:
+            return [item for item in items if item.list_type == list_type]
+        return items
+
+    async def create_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+        groups: Optional[Sequence[int]] = None,
+        comment: Optional[str] = None,
+        enabled: bool = True,
+    ) -> PiholeFilterList:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        if self.fail_auth:
+            raise PiholeAuthError("Simulated bad Pi-hole password")
+        list_id = self._next_filter_list_id
+        self._next_filter_list_id += 1
+        created = PiholeFilterList(
+            id=list_id,
+            address=address,
+            list_type=list_type,
+            comment=comment,
+            groups=list(groups) if groups is not None else [0],
+            enabled=bool(enabled),
+        )
+        self.filter_lists[f"{list_type}:{address}"] = created
+        return created
+
+    async def update_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+        groups: Optional[Sequence[int]] = None,
+        comment: Any = _UNSET,
+        enabled: Optional[bool] = None,
+    ) -> PiholeFilterList:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        if self.fail_auth:
+            raise PiholeAuthError("Simulated bad Pi-hole password")
+        key = f"{list_type}:{address}"
+        existing = self.filter_lists.get(key)
+        if existing is None:
+            raise PiholeNotFoundError(
+                f"Pi-hole {list_type} list '{address}' was not found."
+            )
+        updated = PiholeFilterList(
+            id=existing.id,
+            address=existing.address,
+            list_type=existing.list_type,
+            comment=existing.comment if comment is _UNSET else comment,
+            groups=list(groups) if groups is not None else list(existing.groups),
+            enabled=bool(enabled) if enabled is not None else existing.enabled,
+        )
+        self.filter_lists[key] = updated
+        return updated
+
+    async def delete_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+    ) -> bool:
+        if self.fail_connection:
+            raise PiholeConnectionError("Simulated offline Pi-hole")
+        if self.fail_auth:
+            raise PiholeAuthError("Simulated bad Pi-hole password")
+        return self.filter_lists.pop(f"{list_type}:{address}", None) is not None
 
     async def trigger_gravity_update(self) -> str:
         if self.fail_connection:
@@ -662,5 +785,943 @@ async def test_dns_queries_endpoint_filters_cursor_validation_and_error_mapping(
             err_res = await client.get("/api/v1/dns/queries")
             assert err_res.status_code == 503
             assert "Simulated offline Pi-hole" not in err_res.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_domain_rule_update_endpoint_preservation_validation_auth_and_errors() -> None:
+    """Verify `PATCH /api/v1/dns/domains/{rule_type}/{domain}` behavior, preservation, and errors."""
+    fake_provider = FakeDNSProvider()
+    fake_provider.rules["deny:ads.example.test"] = DNSDomainRule(
+        domain="ads.example.test",
+        rule_type="deny",
+        kind="exact",
+        comment="Initial block comment",
+        enabled=True,
+        groups=[0],
+    )
+    fake_provider.rules["allow:trusted.example.test"] = DNSDomainRule(
+        domain="trusted.example.test",
+        rule_type="allow",
+        kind="exact",
+        comment="Keep this comment",
+        enabled=False,
+        groups=[2],
+    )
+    mock_session = AsyncMock()
+
+    async def override_db():
+        yield mock_session
+
+    audit_mock = AsyncMock()
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Unauthenticated -> 401
+            unauth = await client.patch(
+                "/api/v1/dns/domains/block/ads.example.test",
+                json={"enabled": False},
+            )
+            assert unauth.status_code == 401
+
+            # 2. Non-admin viewer -> 403
+            app.dependency_overrides[get_current_user] = lambda: User(
+                id=uuid.uuid4(),
+                username="viewer",
+                password_hash="hashed",
+                role="viewer",
+                is_active=True,
+                created_at=datetime.now(timezone.utc),
+            )
+            forbidden = await client.patch(
+                "/api/v1/dns/domains/block/ads.example.test",
+                json={"enabled": False},
+            )
+            assert forbidden.status_code == 403
+
+            app.dependency_overrides.pop(get_current_user, None)
+            app.dependency_overrides[get_dns_provider] = lambda: fake_provider
+            app.dependency_overrides[require_admin] = _fake_admin_user
+            app.dependency_overrides[get_db_session] = override_db
+
+            with patch("app.api.v1.dns.record_audit_log", new=audit_mock):
+                # 3. Empty payload or explicit enabled=null -> 422
+                empty_res = await client.patch(
+                    "/api/v1/dns/domains/block/ads.example.test",
+                    json={},
+                )
+                assert empty_res.status_code == 422
+
+                null_enabled_res = await client.patch(
+                    "/api/v1/dns/domains/block/ads.example.test",
+                    json={"enabled": None},
+                )
+                assert null_enabled_res.status_code == 422
+
+                # 4. Invalid domain or rule_type -> 422
+                bad_domain = await client.patch(
+                    "/api/v1/dns/domains/block/not%20valid!",
+                    json={"enabled": False},
+                )
+                assert bad_domain.status_code == 422
+
+                bad_type = await client.patch(
+                    "/api/v1/dns/domains/regex/ads.example.test",
+                    json={"enabled": False},
+                )
+                assert bad_type.status_code == 422
+
+                # 5. Missing rule -> 404
+                missing = await client.patch(
+                    "/api/v1/dns/domains/block/missing.example.test",
+                    json={"enabled": False},
+                )
+                assert missing.status_code == 404
+
+                # 6. Update `enabled` only -> preserves existing comment and groups
+                toggle_only = await client.patch(
+                    "/api/v1/dns/domains/block/AdS.Example.Test",
+                    json={"enabled": False},
+                )
+                assert toggle_only.status_code == 200
+                assert toggle_only.json() == {
+                    "domain": "ads.example.test",
+                    "rule_type": "deny",
+                    "kind": "exact",
+                    "comment": "Initial block comment",
+                    "enabled": False,
+                }
+                assert fake_provider.rules["deny:ads.example.test"].groups == [0]
+
+                # 7. Update `comment` only -> preserves existing `enabled` state (False)
+                comment_only = await client.patch(
+                    "/api/v1/dns/domains/allow/trusted.example.test",
+                    json={"comment": "  Updated allow comment  "},
+                )
+                assert comment_only.status_code == 200
+                assert comment_only.json() == {
+                    "domain": "trusted.example.test",
+                    "rule_type": "allow",
+                    "kind": "exact",
+                    "comment": "Updated allow comment",
+                    "enabled": False,
+                }
+                assert fake_provider.rules["allow:trusted.example.test"].groups == [2]
+
+                # 8. Update both fields together (and clear comment explicitly later)
+                both_res = await client.patch(
+                    "/api/v1/dns/domains/block/ads.example.test",
+                    json={"enabled": True, "comment": "Re-enabled tracker block"},
+                )
+                assert both_res.status_code == 200
+                assert both_res.json() == {
+                    "domain": "ads.example.test",
+                    "rule_type": "deny",
+                    "kind": "exact",
+                    "comment": "Re-enabled tracker block",
+                    "enabled": True,
+                }
+
+                # 9. Intent + outcome audit logging recorded for missing 404 (2) + 3 updates (6) = 8
+                assert audit_mock.await_count == 8
+                assert mock_session.commit.await_count == 8
+
+                # 10. Pi-hole connection failure -> 503 without leaking internal detail
+                app.dependency_overrides[get_dns_provider] = lambda: FakeDNSProvider(
+                    fail_connection=True
+                )
+                conn_err = await client.patch(
+                    "/api/v1/dns/domains/block/ads.example.test",
+                    json={"enabled": False},
+                )
+                assert conn_err.status_code == 503
+                assert "Simulated offline Pi-hole" not in conn_err.text
+
+                # 11. Pi-hole auth failure -> 502 without leaking password or internals
+                app.dependency_overrides[get_dns_provider] = lambda: FakeDNSProvider(
+                    fail_auth=True
+                )
+                auth_err = await client.patch(
+                    "/api/v1/dns/domains/block/ads.example.test",
+                    json={"enabled": False},
+                )
+                assert auth_err.status_code == 502
+                assert "Simulated bad Pi-hole password" not in auth_err.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_filter_lists_endpoints_crud_validation_auth_audit_and_errors() -> None:
+    """Verify `/api/v1/dns/lists` GET/POST/PATCH/DELETE, preservation, validation, auth, and audit."""
+    fake_provider = FakeDNSProvider()
+    mock_session = AsyncMock()
+
+    async def override_db():
+        yield mock_session
+
+    audit_mock = AsyncMock()
+    transport = httpx.ASGITransport(app=app)
+    block_url = "https://example.org/lists/blocklist.txt"
+    allow_url = "https://example.org/lists/allowlist.txt"
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Unauthenticated requests -> 401
+            for method, body in [
+                ("GET", None),
+                ("POST", {"address": block_url, "type": "block"}),
+                ("PATCH", {"address": block_url, "type": "block", "enabled": False}),
+                ("DELETE", {"address": block_url, "type": "block"}),
+            ]:
+                unauth = await client.request(method, "/api/v1/dns/lists", json=body)
+                assert unauth.status_code == 401
+
+            # 2. Non-admin viewer requests -> 403
+            app.dependency_overrides[get_current_user] = lambda: User(
+                id=uuid.uuid4(),
+                username="viewer",
+                password_hash="hashed",
+                role="viewer",
+                is_active=True,
+                created_at=datetime.now(timezone.utc),
+            )
+            for method, body in [
+                ("GET", None),
+                ("POST", {"address": block_url, "type": "block"}),
+                ("PATCH", {"address": block_url, "type": "block", "enabled": False}),
+                ("DELETE", {"address": block_url, "type": "block"}),
+            ]:
+                forbidden = await client.request(method, "/api/v1/dns/lists", json=body)
+                assert forbidden.status_code == 403
+
+            app.dependency_overrides.pop(get_current_user, None)
+            app.dependency_overrides[get_dns_provider] = lambda: fake_provider
+            app.dependency_overrides[require_admin] = _fake_admin_user
+            app.dependency_overrides[get_db_session] = override_db
+
+            with patch("app.api.v1.dns.record_audit_log", new=audit_mock):
+                # 3. Validation failures -> 422 (invalid URL, unsupported type, empty update)
+                bad_url = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": "ftp://invalid.example/list.txt", "type": "block"},
+                )
+                assert bad_url.status_code == 422
+
+                bad_type_get = await client.get("/api/v1/dns/lists?type=whitelist")
+                assert bad_type_get.status_code == 422
+
+                bad_type_post = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": block_url, "type": "whitelist"},
+                )
+                assert bad_type_post.status_code == 422
+
+                empty_patch = await client.patch(
+                    "/api/v1/dns/lists",
+                    json={"address": block_url, "type": "block"},
+                )
+                assert empty_patch.status_code == 422
+
+                null_enabled_patch = await client.patch(
+                    "/api/v1/dns/lists",
+                    json={"address": block_url, "type": "block", "enabled": None},
+                )
+                assert null_enabled_patch.status_code == 422
+
+                # 4. Create block and allow subscriptions -> 201
+                create_block = await client.post(
+                    "/api/v1/dns/lists",
+                    json={
+                        "address": f" {block_url} ",
+                        "type": "block",
+                        "comment": " Primary blocklist ",
+                        "groups": [0, 3],
+                        "enabled": True,
+                    },
+                )
+                assert create_block.status_code == 201
+                assert create_block.json() == {
+                    "id": 1,
+                    "address": block_url,
+                    "type": "block",
+                    "comment": "Primary blocklist",
+                    "groups": [0, 3],
+                    "enabled": True,
+                }
+
+                create_allow = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": allow_url, "type": "allow"},
+                )
+                assert create_allow.status_code == 201
+                assert create_allow.json() == {
+                    "id": 2,
+                    "address": allow_url,
+                    "type": "allow",
+                    "comment": None,
+                    "groups": [0],
+                    "enabled": True,
+                }
+
+                # 5. List all and filtered by type
+                list_all = await client.get("/api/v1/dns/lists")
+                assert list_all.status_code == 200
+                assert len(list_all.json()["lists"]) == 2
+
+                list_allow = await client.get("/api/v1/dns/lists?type=allow")
+                assert list_allow.status_code == 200
+                assert [item["address"] for item in list_allow.json()["lists"]] == [
+                    allow_url
+                ]
+
+                # 6. Update comment only -> preserves enabled=True and groups=[0, 3]
+                patch_comment = await client.patch(
+                    "/api/v1/dns/lists",
+                    json={
+                        "address": block_url,
+                        "type": "block",
+                        "comment": "  Updated comment  ",
+                    },
+                )
+                assert patch_comment.status_code == 200
+                assert patch_comment.json() == {
+                    "id": 1,
+                    "address": block_url,
+                    "type": "block",
+                    "comment": "Updated comment",
+                    "groups": [0, 3],
+                    "enabled": True,
+                }
+
+                # 7. Update enabled only -> preserves comment and groups=[0, 3]
+                patch_enabled = await client.patch(
+                    "/api/v1/dns/lists",
+                    json={"address": block_url, "type": "block", "enabled": False},
+                )
+                assert patch_enabled.status_code == 200
+                assert patch_enabled.json()["enabled"] is False
+                assert patch_enabled.json()["comment"] == "Updated comment"
+                assert patch_enabled.json()["groups"] == [0, 3]
+
+                # 8. Missing subscription on PATCH and DELETE -> 404
+                missing_patch = await client.patch(
+                    "/api/v1/dns/lists",
+                    json={
+                        "address": "https://missing.example/list.txt",
+                        "type": "block",
+                        "enabled": False,
+                    },
+                )
+                assert missing_patch.status_code == 404
+
+                # 9. Delete existing subscription -> 204, deleting again -> 404
+                del_res = await client.request(
+                    "DELETE",
+                    "/api/v1/dns/lists",
+                    json={"address": block_url, "type": "block"},
+                )
+                assert del_res.status_code == 204
+
+                del_missing = await client.request(
+                    "DELETE",
+                    "/api/v1/dns/lists",
+                    json={"address": block_url, "type": "block"},
+                )
+                assert del_missing.status_code == 404
+
+                # 10. Intent + outcome audit logging for POST(2) + PATCH(2) + missing PATCH(1)
+                #     + DELETE(1) + missing DELETE(1) = 7 requests * 2 phases = 14
+                assert audit_mock.await_count == 14
+                assert mock_session.commit.await_count == 14
+
+                # 11. Pi-hole connection (503) and auth (502) errors mapped safely
+                app.dependency_overrides[get_dns_provider] = lambda: FakeDNSProvider(
+                    fail_connection=True
+                )
+                conn_err = await client.get("/api/v1/dns/lists")
+                assert conn_err.status_code == 503
+                assert "Simulated offline Pi-hole" not in conn_err.text
+
+                app.dependency_overrides[get_dns_provider] = lambda: FakeDNSProvider(
+                    fail_auth=True
+                )
+                auth_err = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": block_url, "type": "block"},
+                )
+                assert auth_err.status_code == 502
+                assert "Simulated bad Pi-hole password" not in auth_err.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def _make_all_dns_mutation_cases(
+    provider: FakeDNSProvider,
+) -> List[tuple[str, str, Optional[Dict[str, Any]], int, str]]:
+    """Seed provider state so all 12 mutation routes can succeed in unit checks."""
+    provider.rules["deny:existing-block.example.test"] = DNSDomainRule(
+        domain="existing-block.example.test",
+        rule_type="deny",
+        kind="exact",
+        comment="seed block",
+        enabled=True,
+        groups=[0],
+    )
+    provider.rules["allow:existing-allow.example.test"] = DNSDomainRule(
+        domain="existing-allow.example.test",
+        rule_type="allow",
+        kind="exact",
+        comment="seed allow",
+        enabled=True,
+        groups=[0],
+    )
+    provider.filter_lists["block:https://example.org/seed-update.txt"] = PiholeFilterList(
+        id=10,
+        address="https://example.org/seed-update.txt",
+        list_type="block",
+        comment="seed update",
+        groups=[0],
+        enabled=True,
+    )
+    provider.filter_lists["block:https://example.org/seed-delete.txt"] = PiholeFilterList(
+        id=11,
+        address="https://example.org/seed-delete.txt",
+        list_type="block",
+        comment="seed delete",
+        groups=[0],
+        enabled=True,
+    )
+    return [
+        ("POST", "/api/v1/dns/enable", None, 200, "dns.enable"),
+        ("POST", "/api/v1/dns/disable", {"duration_seconds": 60}, 200, "dns.disable"),
+        ("POST", "/api/v1/dns/toggle", {"enabled": False, "duration_seconds": 120}, 200, "dns.toggle"),
+        ("POST", "/api/v1/dns/gravity/refresh", None, 200, "dns.gravity_refresh"),
+        ("POST", "/api/v1/dns/domains/block", {"domain": "new-block.example.test"}, 201, "dns.domain_block"),
+        ("DELETE", "/api/v1/dns/domains/block/existing-block.example.test", None, 204, "dns.domain_unblock"),
+        ("POST", "/api/v1/dns/domains/allow", {"domain": "new-allow.example.test"}, 201, "dns.domain_allow"),
+        ("DELETE", "/api/v1/dns/domains/allow/existing-allow.example.test", None, 204, "dns.domain_unallow"),
+        ("PATCH", "/api/v1/dns/domains/block/new-block.example.test", {"enabled": False}, 200, "dns.domain_update"),
+        (
+            "POST",
+            "/api/v1/dns/lists",
+            {"address": "https://example.org/new-list.txt", "type": "block"},
+            201,
+            "dns.list_create",
+        ),
+        (
+            "PATCH",
+            "/api/v1/dns/lists",
+            {"address": "https://example.org/seed-update.txt", "type": "block", "enabled": False},
+            200,
+            "dns.list_update",
+        ),
+        (
+            "DELETE",
+            "/api/v1/dns/lists",
+            {"address": "https://example.org/seed-delete.txt", "type": "block"},
+            204,
+            "dns.list_delete",
+        ),
+    ]
+
+
+class _SpyDNSProvider(FakeDNSProvider):
+    """Spy subclass recording external Pi-hole mutation invocations and order."""
+
+    def __init__(self, events: List[str], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.events = events
+        self.mutation_calls: List[str] = []
+
+    async def set_blocking(
+        self, enabled: bool, timer_seconds: Optional[int] = None
+    ) -> DNSBlockingState:
+        self.events.append("pihole:set_blocking")
+        self.mutation_calls.append("set_blocking")
+        return await super().set_blocking(enabled=enabled, timer_seconds=timer_seconds)
+
+    async def trigger_gravity_update(self) -> str:
+        self.events.append("pihole:trigger_gravity_update")
+        self.mutation_calls.append("trigger_gravity_update")
+        return await super().trigger_gravity_update()
+
+    async def add_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        comment: Optional[str] = None,
+    ) -> DNSDomainRule:
+        self.events.append("pihole:add_domain_rule")
+        self.mutation_calls.append("add_domain_rule")
+        return await super().add_domain_rule(
+            domain=domain, rule_type=rule_type, comment=comment
+        )
+
+    async def update_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        kind: Literal["exact", "regex"] = "exact",
+        comment: Any = _UNSET,
+        enabled: Optional[bool] = None,
+        groups: Optional[Sequence[int]] = None,
+    ) -> DNSDomainRule:
+        self.events.append("pihole:update_domain_rule")
+        self.mutation_calls.append("update_domain_rule")
+        return await super().update_domain_rule(
+            domain=domain,
+            rule_type=rule_type,
+            kind=kind,
+            comment=comment,
+            enabled=enabled,
+            groups=groups,
+        )
+
+    async def remove_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+    ) -> bool:
+        self.events.append("pihole:remove_domain_rule")
+        self.mutation_calls.append("remove_domain_rule")
+        return await super().remove_domain_rule(
+            domain=domain, rule_type=rule_type
+        )
+
+    async def create_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+        groups: Optional[Sequence[int]] = None,
+        comment: Optional[str] = None,
+        enabled: bool = True,
+    ) -> PiholeFilterList:
+        self.events.append("pihole:create_filter_list")
+        self.mutation_calls.append("create_filter_list")
+        return await super().create_filter_list(
+            address=address,
+            list_type=list_type,
+            groups=groups,
+            comment=comment,
+            enabled=enabled,
+        )
+
+    async def update_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+        groups: Optional[Sequence[int]] = None,
+        comment: Any = _UNSET,
+        enabled: Optional[bool] = None,
+    ) -> PiholeFilterList:
+        self.events.append("pihole:update_filter_list")
+        self.mutation_calls.append("update_filter_list")
+        return await super().update_filter_list(
+            address=address,
+            list_type=list_type,
+            groups=groups,
+            comment=comment,
+            enabled=enabled,
+        )
+
+    async def delete_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+    ) -> bool:
+        self.events.append("pihole:delete_filter_list")
+        self.mutation_calls.append("delete_filter_list")
+        return await super().delete_filter_list(address=address, list_type=list_type)
+
+
+async def test_dns_audit_intent_failure_prevents_all_12_pihole_mutations() -> None:
+    """Case A: `record_audit_log` or intent `commit()` failure prevents any Pi-hole call."""
+    events: List[str] = []
+    spy_provider = _SpyDNSProvider(events)
+    cases = _make_all_dns_mutation_cases(spy_provider)
+
+    mock_session = AsyncMock()
+
+    async def override_db():
+        yield mock_session
+
+    app.dependency_overrides[get_dns_provider] = lambda: spy_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+    app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. `record_audit_log` raises before Pi-hole is ever called
+            for method, path, body, _status, _action in cases:
+                mock_session.reset_mock()
+                spy_provider.mutation_calls.clear()
+                with patch(
+                    "app.api.v1.dns.record_audit_log",
+                    new=AsyncMock(side_effect=RuntimeError("Intent DB insert error")),
+                ):
+                    res = await client.request(method, path, json=body)
+                assert res.status_code == 500
+                assert res.json()["detail"] == "Failed to persist audit record."
+                assert spy_provider.mutation_calls == []
+                assert mock_session.rollback.await_count == 1
+                assert mock_session.commit.await_count == 0
+
+            # 2. Intent `session.commit()` raises before Pi-hole is ever called
+            mock_session.commit.side_effect = RuntimeError("Intent commit failed")
+            for method, path, body, _status, _action in cases:
+                mock_session.rollback.reset_mock()
+                mock_session.commit.reset_mock()
+                spy_provider.mutation_calls.clear()
+                fake_intent = type("IntentEntry", (), {"id": uuid.uuid4()})()
+                with patch(
+                    "app.api.v1.dns.record_audit_log",
+                    new=AsyncMock(return_value=fake_intent),
+                ):
+                    res = await client.request(method, path, json=body)
+                assert res.status_code == 500
+                assert res.json()["detail"] == "Failed to persist audit record."
+                assert spy_provider.mutation_calls == []
+                assert mock_session.rollback.await_count == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_audit_intent_commits_before_all_12_pihole_mutations() -> None:
+    """Case B: All 12 endpoints commit intent before Pi-hole, then record `.outcome`."""
+    events: List[str] = []
+    spy_provider = _SpyDNSProvider(events)
+    cases = _make_all_dns_mutation_cases(spy_provider)
+    recorded_audits: List[Dict[str, Any]] = []
+
+    mock_session = AsyncMock()
+
+    async def tracked_record_audit_log(**kwargs: Any) -> Any:
+        entry_id = uuid.uuid4()
+        recorded_audits.append({"id": entry_id, **kwargs})
+        phase = kwargs["details"].get("phase")
+        events.append(f"audit:{phase}")
+        return type("AuditEntry", (), {"id": entry_id})()
+
+    async def tracked_commit() -> None:
+        last_phase = recorded_audits[-1]["details"]["phase"]
+        events.append(f"commit:{last_phase}")
+
+    mock_session.commit.side_effect = tracked_commit
+
+    async def override_db():
+        yield mock_session
+
+    app.dependency_overrides[get_dns_provider] = lambda: spy_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+    app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with patch(
+                "app.api.v1.dns.record_audit_log", side_effect=tracked_record_audit_log
+            ):
+                for method, path, body, expected_status, expected_action in cases:
+                    events.clear()
+                    recorded_audits.clear()
+                    res = await client.request(method, path, json=body)
+                    assert res.status_code == expected_status
+
+                    assert len(recorded_audits) == 2
+                    intent_row, outcome_row = recorded_audits
+                    assert intent_row["action"] == expected_action
+                    assert intent_row["details"]["phase"] == "intent"
+                    assert outcome_row["action"] == f"{expected_action}.outcome"
+                    assert outcome_row["details"]["phase"] == "outcome"
+                    assert outcome_row["details"]["outcome"] == "succeeded"
+                    assert outcome_row["details"]["intent_id"] == str(intent_row["id"])
+
+                    assert events[0] == "audit:intent"
+                    assert events[1] == "commit:intent"
+                    assert events[2].startswith("pihole:")
+                    assert events[-2] == "audit:outcome"
+                    assert events[-1] == "commit:outcome"
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_target_id_clamping_preserves_full_url_and_domain_in_details() -> None:
+    """Long valid URLs (>120 chars) clamp `target_id` to 120 chars while keeping full URL in `details`."""
+    events: List[str] = []
+    spy_provider = _SpyDNSProvider(events)
+    recorded_audits: List[Dict[str, Any]] = []
+    long_url = "https://example.org/" + ("segment/" * 16) + "blocklist.txt"
+    assert len(long_url) > 120
+
+    mock_session = AsyncMock()
+
+    async def tracked_record_audit_log(**kwargs: Any) -> Any:
+        entry_id = uuid.uuid4()
+        recorded_audits.append({"id": entry_id, **kwargs})
+        return type("AuditEntry", (), {"id": entry_id})()
+
+    async def override_db():
+        yield mock_session
+
+    app.dependency_overrides[get_dns_provider] = lambda: spy_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+    app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with patch(
+                "app.api.v1.dns.record_audit_log", side_effect=tracked_record_audit_log
+            ):
+                res = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": long_url, "type": "block"},
+                )
+        assert res.status_code == 201
+        intent_row, outcome_row = recorded_audits
+        assert len(intent_row["target_id"]) == 120
+        assert intent_row["target_id"] == long_url[:120]
+        assert intent_row["details"]["address"] == long_url
+        assert len(outcome_row["target_id"]) == 120
+        assert outcome_row["details"]["address"] == long_url
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_missing_and_error_branches_preserve_intent_and_record_outcome(
+    caplog: Any,
+) -> None:
+    """Cases C & E: Missing resources (404) and provider errors (502/503) record outcome after committed intent."""
+    caplog.set_level(logging.INFO)
+    events: List[str] = []
+    recorded_audits: List[Dict[str, Any]] = []
+    mock_session = AsyncMock()
+
+    async def tracked_record_audit_log(**kwargs: Any) -> Any:
+        entry_id = uuid.uuid4()
+        recorded_audits.append({"id": entry_id, **kwargs})
+        events.append(f"audit:{kwargs['details']['phase']}")
+        return type("AuditEntry", (), {"id": entry_id})()
+
+    async def tracked_commit() -> None:
+        events.append(f"commit:{recorded_audits[-1]['details']['phase']}")
+
+    mock_session.commit.side_effect = tracked_commit
+
+    async def override_db():
+        yield mock_session
+
+    app.dependency_overrides[require_admin] = _fake_admin_user
+    app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with patch(
+                "app.api.v1.dns.record_audit_log", side_effect=tracked_record_audit_log
+            ):
+                # 1. Missing domain on DELETE -> commits intent before Pi-hole, returns 404, logs not_found
+                app.dependency_overrides[get_dns_provider] = lambda: _SpyDNSProvider(
+                    events
+                )
+                events.clear()
+                recorded_audits.clear()
+                del_missing = await client.delete(
+                    "/api/v1/dns/domains/block/missing.example.test"
+                )
+                assert del_missing.status_code == 404
+                assert events == [
+                    "audit:intent",
+                    "commit:intent",
+                    "pihole:remove_domain_rule",
+                    "audit:outcome",
+                    "commit:outcome",
+                ]
+                assert recorded_audits[1]["details"]["outcome"] == "not_found"
+                assert recorded_audits[1]["details"]["http_status"] == 404
+
+                # 2. Missing filter list on DELETE -> returns 404, logs not_found outcome
+                events.clear()
+                recorded_audits.clear()
+                del_list_missing = await client.request(
+                    "DELETE",
+                    "/api/v1/dns/lists",
+                    json={"address": "https://missing.example/list.txt", "type": "block"},
+                )
+                assert del_list_missing.status_code == 404
+                assert recorded_audits[1]["details"]["outcome"] == "not_found"
+
+                # 3. Missing rule on PATCH (PiholeNotFoundError) -> returns 404, logs not_found outcome
+                events.clear()
+                recorded_audits.clear()
+                patch_missing = await client.patch(
+                    "/api/v1/dns/domains/block/missing.example.test",
+                    json={"enabled": False},
+                )
+                assert patch_missing.status_code == 404
+                assert recorded_audits[1]["details"]["outcome"] == "not_found"
+                assert recorded_audits[1]["details"]["error_type"] == "PiholeNotFoundError"
+
+                # 4. Offline Pi-hole -> 503, safe failed outcome without secret leakage
+                app.dependency_overrides[get_dns_provider] = lambda: _SpyDNSProvider(
+                    events, fail_connection=True
+                )
+                events.clear()
+                recorded_audits.clear()
+                conn_res = await client.post("/api/v1/dns/enable")
+                assert conn_res.status_code == 503
+                assert "Simulated offline Pi-hole" not in conn_res.text
+                assert recorded_audits[1]["details"]["outcome"] == "failed"
+                assert recorded_audits[1]["details"]["http_status"] == 503
+
+                # 5. Auth failure -> 502, safe failed outcome without secret leakage
+                app.dependency_overrides[get_dns_provider] = lambda: _SpyDNSProvider(
+                    events, fail_auth=True
+                )
+                events.clear()
+                recorded_audits.clear()
+                auth_res = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": "https://example.org/a.txt", "type": "block"},
+                )
+                assert auth_res.status_code == 502
+                assert "Simulated bad Pi-hole password" not in auth_res.text
+                assert "Simulated bad Pi-hole password" not in caplog.text
+                assert recorded_audits[1]["details"]["outcome"] == "failed"
+                assert recorded_audits[1]["details"]["http_status"] == 502
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_dns_outcome_audit_failure_preserves_response_and_rolls_back_only_outcome(
+    caplog: Any,
+) -> None:
+    """Case D: Outcome logging failure rolls back only outcome and preserves response & intent."""
+    caplog.set_level(logging.ERROR)
+    events: List[str] = []
+    spy_provider = _SpyDNSProvider(events)
+    mock_session = AsyncMock()
+
+    async def override_db():
+        yield mock_session
+
+    app.dependency_overrides[get_dns_provider] = lambda: spy_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+    app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Intent succeeds, Pi-hole succeeds, outcome commit fails -> 200 preserved, outcome rolled back
+            intent_id = uuid.uuid4()
+            call_counter = {"commits": 0}
+
+            async def commit_fail_second() -> None:
+                call_counter["commits"] += 1
+                if call_counter["commits"] == 1:
+                    events.append("commit:intent")
+                    return None
+                events.append("commit:outcome_fail")
+                raise RuntimeError("Outcome commit failed")
+
+            mock_session.commit.side_effect = commit_fail_second
+            fake_entries = [
+                type("IntentEntry", (), {"id": intent_id})(),
+                type("OutcomeEntry", (), {"id": uuid.uuid4()})(),
+            ]
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                new=AsyncMock(side_effect=fake_entries),
+            ):
+                res = await client.post("/api/v1/dns/enable")
+
+            assert res.status_code == 200
+            assert res.json()["enabled"] is True
+            assert events == ["commit:intent", "pihole:set_blocking", "commit:outcome_fail"]
+            assert mock_session.rollback.await_count == 1
+            assert "Failed to commit DNS audit outcome" in caplog.text
+
+            # 2. Intent succeeds, Pi-hole fails (503), outcome commit ALSO fails -> 503 preserved
+            mock_session.reset_mock()
+            events.clear()
+            app.dependency_overrides[get_dns_provider] = lambda: _SpyDNSProvider(
+                events, fail_connection=True
+            )
+            call_counter["commits"] = 0
+            mock_session.commit.side_effect = commit_fail_second
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                new=AsyncMock(
+                    side_effect=[
+                        type("IntentEntry", (), {"id": uuid.uuid4()})(),
+                        RuntimeError("Outcome write failed too"),
+                    ]
+                ),
+            ):
+                err_res = await client.post("/api/v1/dns/enable")
+
+            assert err_res.status_code == 503
+            assert mock_session.rollback.await_count == 1
+            assert "Simulated offline Pi-hole" not in err_res.text
+
+            # 3. Intent succeeds, HTTP 204 DELETE succeeds, AND outcome + rollback BOTH fail -> 204 preserved
+            mock_session.reset_mock()
+            events.clear()
+            spy_delete_provider = _SpyDNSProvider(events)
+            spy_delete_provider.rules["deny:outcome-fail-204.example.test"] = DNSDomainRule(
+                domain="outcome-fail-204.example.test",
+                rule_type="deny",
+                kind="exact",
+                comment=None,
+                enabled=True,
+                groups=[0],
+            )
+            app.dependency_overrides[get_dns_provider] = lambda: spy_delete_provider
+            call_counter["commits"] = 0
+            mock_session.commit.side_effect = commit_fail_second
+            mock_session.rollback.side_effect = RuntimeError("Outcome rollback also failed")
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                new=AsyncMock(
+                    side_effect=[
+                        type("IntentEntry", (), {"id": uuid.uuid4()})(),
+                        type("OutcomeEntry", (), {"id": uuid.uuid4()})(),
+                    ]
+                ),
+            ):
+                del_204_res = await client.delete(
+                    "/api/v1/dns/domains/block/outcome-fail-204.example.test"
+                )
+
+            assert del_204_res.status_code == 204
+            assert "Failed to roll back DNS audit outcome" in caplog.text
+
+            # 4. Intent succeeds, Pi-hole fails (502 auth error), AND outcome + rollback BOTH fail -> 502 preserved
+            mock_session.reset_mock()
+            events.clear()
+            app.dependency_overrides[get_dns_provider] = lambda: _SpyDNSProvider(
+                events, fail_auth=True
+            )
+            call_counter["commits"] = 0
+            mock_session.commit.side_effect = commit_fail_second
+            mock_session.rollback.side_effect = RuntimeError("Outcome rollback also failed")
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                new=AsyncMock(
+                    side_effect=[
+                        type("IntentEntry", (), {"id": uuid.uuid4()})(),
+                        RuntimeError("Outcome write failed too"),
+                    ]
+                ),
+            ):
+                auth_502_res = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": "https://example.org/rollback-fail.txt", "type": "block"},
+                )
+
+            assert auth_502_res.status_code == 502
+            assert "Simulated bad Pi-hole password" not in auth_502_res.text
     finally:
         app.dependency_overrides.clear()

@@ -5,7 +5,8 @@ Pydantic request and response schemas for the DNS Filtering Management endpoints
 from datetime import datetime
 import re
 from typing import List, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from urllib.parse import urlparse
+from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
 from app.schemas.device_activity import AttributedDNSQuery
 
@@ -21,6 +22,33 @@ def validate_domain_value(raw_domain: str) -> str:
     if not _DOMAIN_PATTERN.match(cleaned):
         raise ValueError("Invalid domain name format.")
     return cleaned
+
+
+def validate_list_address(address: str) -> str:
+    """Validate an HTTP/HTTPS filter list subscription URL safely."""
+    if not isinstance(address, str):
+        raise ValueError("Filter list address must be a string.")
+    cleaned = address.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Filter list address cannot be empty or contain whitespace.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Invalid filter list URL {address!r}. Expected an http:// or https:// URL."
+        )
+    return cleaned
+
+
+def _normalize_group_ids_input(raw_groups: Optional[List[int]]) -> Optional[List[int]]:
+    """Deduplicate non-negative integer group IDs while preserving explicit `[]`."""
+    if raw_groups is None:
+        return None
+    seen: dict[int, None] = {}
+    for gid in raw_groups:
+        if isinstance(gid, bool) or not isinstance(gid, int) or gid < 0:
+            raise ValueError("Group IDs must be integers >= 0.")
+        seen.setdefault(gid, None)
+    return list(seen.keys())
 
 
 class DNSHealthResponse(BaseModel):
@@ -171,6 +199,39 @@ class DomainRuleRequest(BaseModel):
         return validate_domain_value(value)
 
 
+class DomainRuleUpdateRequest(BaseModel):
+    """
+    Partial update payload for an existing exact allow or deny domain rule.
+
+    Uses Pydantic's `model_fields_set` so callers can omit either `enabled` or
+    `comment` without overwriting existing values, while still allowing an
+    explicit `comment: null` (or blank string) to clear an existing comment.
+    """
+
+    enabled: Optional[bool] = None
+    comment: Optional[str] = Field(default=None, max_length=200)
+
+    @field_validator("comment")
+    @classmethod
+    def normalize_comment(cls, value: Optional[str]) -> Optional[str]:
+        """Trim surrounding whitespace and normalize blank comments to `None`."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> "DomainRuleUpdateRequest":
+        """Reject empty updates and explicit `enabled: null` values."""
+        if not self.model_fields_set:
+            raise ValueError(
+                "At least one field ('enabled' or 'comment') must be provided."
+            )
+        if "enabled" in self.model_fields_set and self.enabled is None:
+            raise ValueError("'enabled' cannot be null when provided.")
+        return self
+
+
 class DomainRuleResponse(BaseModel):
     """Representation of an exact allow or deny rule in Pi-hole."""
 
@@ -185,6 +246,118 @@ class DomainRuleListResponse(BaseModel):
     """List wrapper for exact allow or deny rules."""
 
     rules: List[DomainRuleResponse]
+
+
+class FilterListRequest(BaseModel):
+    """Payload to subscribe Pi-hole to an external blocklist or allowlist URL."""
+
+    address: str
+    type: Literal["allow", "block"] = "block"
+    comment: Optional[str] = Field(default=None, max_length=200)
+    groups: Optional[List[StrictInt]] = None
+    enabled: bool = True
+
+    @field_validator("address")
+    @classmethod
+    def check_address(cls, value: str) -> str:
+        """Ensure subscription URL is a valid http:// or https:// URL."""
+        return validate_list_address(value)
+
+    @field_validator("comment")
+    @classmethod
+    def normalize_comment(cls, value: Optional[str]) -> Optional[str]:
+        """Trim surrounding whitespace and normalize blank comments to `None`."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+    @field_validator("groups")
+    @classmethod
+    def check_groups(cls, value: Optional[List[int]]) -> Optional[List[int]]:
+        """Ensure supplied group IDs are integers >= 0 while keeping `[]` distinct."""
+        return _normalize_group_ids_input(value)
+
+
+class FilterListUpdateRequest(BaseModel):
+    """
+    Partial update payload for an existing Pi-hole filter list subscription.
+
+    Identifies the target subscription by `(address, type)` and uses
+    `model_fields_set` so omitted `comment`, `groups`, or `enabled` fields
+    preserve their existing Pi-hole values.
+    """
+
+    address: str
+    type: Literal["allow", "block"] = "block"
+    comment: Optional[str] = Field(default=None, max_length=200)
+    groups: Optional[List[StrictInt]] = None
+    enabled: Optional[bool] = None
+
+    @field_validator("address")
+    @classmethod
+    def check_address(cls, value: str) -> str:
+        """Ensure subscription URL is a valid http:// or https:// URL."""
+        return validate_list_address(value)
+
+    @field_validator("comment")
+    @classmethod
+    def normalize_comment(cls, value: Optional[str]) -> Optional[str]:
+        """Trim surrounding whitespace and normalize blank comments to `None`."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+    @field_validator("groups")
+    @classmethod
+    def check_groups(cls, value: Optional[List[int]]) -> Optional[List[int]]:
+        """Ensure supplied group IDs are integers >= 0."""
+        return _normalize_group_ids_input(value)
+
+    @model_validator(mode="after")
+    def require_at_least_one_update_field(self) -> "FilterListUpdateRequest":
+        """Reject requests without any updatable attribute or with null enabled/groups."""
+        updatable_fields = self.model_fields_set & {"comment", "groups", "enabled"}
+        if not updatable_fields:
+            raise ValueError(
+                "At least one field ('comment', 'groups', or 'enabled') must be provided."
+            )
+        if "enabled" in self.model_fields_set and self.enabled is None:
+            raise ValueError("'enabled' cannot be null when provided.")
+        if "groups" in self.model_fields_set and self.groups is None:
+            raise ValueError("'groups' cannot be null when provided.")
+        return self
+
+
+class FilterListDeleteRequest(BaseModel):
+    """Payload identifying a Pi-hole filter list subscription to unsubscribe/remove."""
+
+    address: str
+    type: Literal["allow", "block"] = "block"
+
+    @field_validator("address")
+    @classmethod
+    def check_address(cls, value: str) -> str:
+        """Ensure subscription URL is a valid http:// or https:// URL."""
+        return validate_list_address(value)
+
+
+class FilterListResponse(BaseModel):
+    """Representation of a Pi-hole blocklist or allowlist subscription."""
+
+    id: Optional[int] = None
+    address: str
+    type: Literal["allow", "block"]
+    comment: Optional[str] = None
+    groups: List[int] = Field(default_factory=list)
+    enabled: bool
+
+
+class FilterListListResponse(BaseModel):
+    """List wrapper for Pi-hole blocklist and allowlist subscriptions."""
+
+    lists: List[FilterListResponse]
 
 
 class GravityRefreshResponse(BaseModel):

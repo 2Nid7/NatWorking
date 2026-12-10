@@ -16,3 +16,7 @@ class PiholeAuthError(PiholeError):
 
 class PiholeConnectionError(PiholeError):
     """Raised when the Pi-hole API cannot be reached or times out."""
+
+
+class PiholeNotFoundError(PiholeError):
+    """Raised when a requested Pi-hole resource or rule does not exist."""

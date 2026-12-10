@@ -48,6 +48,84 @@ describe("LANShield Auth and Dashboard", () => {
       active_clients: 2,
     });
 
+    const domainRulesSpy = vi
+      .spyOn(dnsApi, "fetchDomainRules")
+      .mockResolvedValueOnce({
+        rules: [
+          {
+            domain: "ads.banner.test",
+            rule_type: "deny",
+            kind: "exact",
+            comment: "Blocked banner",
+            enabled: true,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        rules: [
+          {
+            domain: "ads.banner.test",
+            rule_type: "deny",
+            kind: "exact",
+            comment: "Blocked banner",
+            enabled: true,
+          },
+          {
+            domain: "telemetry.example.com",
+            rule_type: "deny",
+            kind: "exact",
+            comment: null,
+            enabled: true,
+          },
+        ],
+      });
+
+    const addDomainRuleSpy = vi.spyOn(dnsApi, "addDomainRule").mockResolvedValue({
+      domain: "telemetry.example.com",
+      rule_type: "deny",
+      kind: "exact",
+      comment: null,
+      enabled: true,
+    });
+
+    const filterListsSpy = vi.spyOn(dnsApi, "fetchFilterLists").mockResolvedValue({
+      lists: [
+        {
+          id: 1,
+          address: "https://hosts.example.test/block.txt",
+          type: "block",
+          comment: "Dashboard test list",
+          groups: [0],
+          enabled: true,
+        },
+      ],
+    });
+
+    const statsSpy = vi.spyOn(dnsApi, "fetchDnsStats").mockResolvedValue({
+      total_queries: 42,
+      blocked_queries: 10,
+      allowed_queries: 32,
+      forwarded_queries: 20,
+      cached_queries: 12,
+      percent_blocked: 23.8,
+      unique_domains: 18,
+      domains_being_blocked: 81677,
+      active_clients: 2,
+      blocking_enabled: true,
+    });
+
+    const topDomainsSpy = vi.spyOn(dnsApi, "fetchTopDomains").mockResolvedValue({
+      permitted: [{ domain: "docs.example.com", count: 19 }],
+      blocked: [{ domain: "tracker.example.com", count: 7 }],
+      limit: 10,
+    });
+
+    const topClientsSpy = vi.spyOn(dnsApi, "fetchTopClients").mockResolvedValue({
+      total_clients: [{ ip: "192.168.1.50", name: "living-room-tv", count: 28 }],
+      blocked_clients: [{ ip: "192.168.1.50", name: "living-room-tv", count: 7 }],
+      limit: 10,
+    });
+
     const queriesSpy = vi.spyOn(dnsApi, "fetchDnsQueries").mockResolvedValue({
       queries: [
         {
@@ -103,9 +181,19 @@ describe("LANShield Auth and Dashboard", () => {
       });
       expect(screen.getByRole("heading", { name: "LANShield" })).toBeInTheDocument();
       expect(screen.getByText("81,677")).toBeInTheDocument();
+      expect(screen.getByText("ads.banner.test")).toBeInTheDocument();
+      expect(
+        screen.getByText("https://hosts.example.test/block.txt")
+      ).toBeInTheDocument();
+      expect(screen.getByText("docs.example.com")).toBeInTheDocument();
       expect(screen.getByText("telemetry.example.com")).toBeInTheDocument();
     });
 
+    const domainRulesCallsBeforeToggle = domainRulesSpy.mock.calls.length;
+    const filterListsCallsBeforeToggle = filterListsSpy.mock.calls.length;
+    const statsCallsBeforeToggle = statsSpy.mock.calls.length;
+    const topDomainsCallsBeforeToggle = topDomainsSpy.mock.calls.length;
+    const topClientsCallsBeforeToggle = topClientsSpy.mock.calls.length;
     const queryCallsBeforeToggle = queriesSpy.mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Pause 5 Min" }));
 
@@ -116,6 +204,29 @@ describe("LANShield Auth and Dashboard", () => {
       });
       expect(screen.getByText("Paused / Disabled")).toBeInTheDocument();
     });
+    expect(domainRulesSpy.mock.calls.length).toBe(domainRulesCallsBeforeToggle);
+    expect(filterListsSpy.mock.calls.length).toBe(filterListsCallsBeforeToggle);
+    expect(statsSpy.mock.calls.length).toBe(statsCallsBeforeToggle);
+    expect(topDomainsSpy.mock.calls.length).toBe(topDomainsCallsBeforeToggle);
+    expect(topClientsSpy.mock.calls.length).toBe(topClientsCallsBeforeToggle);
     expect(queriesSpy.mock.calls.length).toBe(queryCallsBeforeToggle);
+
+    // Quick-blocking a domain from query logs notifies DnsDomainRulesSection to refresh
+    fireEvent.click(
+      screen.getByRole("button", { name: "Block telemetry.example.com" })
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Confirm block telemetry.example.com",
+      })
+    );
+
+    await waitFor(() => {
+      expect(addDomainRuleSpy).toHaveBeenCalledWith("block", {
+        domain: "telemetry.example.com",
+      });
+      expect(domainRulesSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getAllByText("telemetry.example.com").length).toBeGreaterThanOrEqual(2);
+    });
   });
 });

@@ -204,6 +204,171 @@ async def test_failed_audit_rolls_back_all_device_mutations_atomically() -> None
             await cleanup_session.commit()
 
 
+async def test_dns_audit_before_mutation_durable_postgres_lifecycle() -> None:
+    """
+    Prove against live PostgreSQL that:
+    1. A separate DB session already sees the committed intent row *inside* the Pi-hole call.
+    2. Pi-hole failures leave the committed intent + failure outcome durable in PostgreSQL.
+    3. Outcome persistence failures roll back only outcome without erasing the intent row.
+    4. Intent persistence failures prevent Pi-hole execution completely.
+    """
+    admin_id = uuid.uuid4()
+    admin_username = f"pg_dns_tx_{admin_id.hex[:8]}"
+    observed_intents_during_pihole: List[str] = []
+    provider_calls: List[str] = []
+
+    class VerifyingDNSProvider(FakeDNSProvider):
+        async def add_domain_rule(self, domain: str, rule_type: str, **kwargs):  # type: ignore[override]
+            provider_calls.append(f"add:{rule_type}:{domain}")
+            # Query via an independent PostgreSQL connection: only committed rows are visible
+            async with _postgres_session() as reader_session:
+                rows = (
+                    await reader_session.execute(
+                        select(AuditLog).where(
+                            AuditLog.user_id == admin_id,
+                            AuditLog.target_id == domain,
+                        )
+                    )
+                ).scalars().all()
+                observed_intents_during_pihole.extend(r.action for r in rows)
+            return await super().add_domain_rule(
+                domain=domain, rule_type=rule_type, **kwargs
+            )
+
+        async def set_blocking(self, enabled: bool, timer_seconds=None):  # type: ignore[override]
+            provider_calls.append(f"set_blocking:{enabled}")
+            return await super().set_blocking(
+                enabled=enabled, timer_seconds=timer_seconds
+            )
+
+    try:
+        async with _postgres_session() as setup_session:
+            setup_session.add(
+                User(
+                    id=admin_id,
+                    username=admin_username,
+                    password_hash=hash_password("PgDnsTx123!"),
+                    role="admin",
+                    is_active=True,
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+            await setup_session.commit()
+
+        async def override_db():
+            async with _postgres_session() as s:
+                yield s
+
+        verifying_provider = VerifyingDNSProvider()
+        app.dependency_overrides[get_dns_provider] = lambda: verifying_provider
+        app.dependency_overrides[get_db_session] = override_db
+        token = create_access_token(
+            user_id=str(admin_id), username=admin_username, role="admin"
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Success path: separate PostgreSQL connection sees committed intent mid-call
+            ok_block = await client.post(
+                "/api/v1/dns/domains/block",
+                headers=headers,
+                json={"domain": "pg-visible.example.test"},
+            )
+            assert ok_block.status_code == 201
+            assert observed_intents_during_pihole == ["dns.domain_block"]
+
+            # 2. Pi-hole offline failure: intent remains committed + failed outcome persisted
+            verifying_provider.fail_connection = True
+            fail_enable = await client.post("/api/v1/dns/enable", headers=headers)
+            assert fail_enable.status_code == 503
+            verifying_provider.fail_connection = False
+
+            # 3. Outcome write failure: Pi-hole succeeds (201), intent stays durable, outcome rolled back
+            from app.repositories import audit_repo as real_audit_repo
+
+            calls = {"count": 0}
+
+            async def fail_on_second_audit(**kwargs):
+                calls["count"] += 1
+                if calls["count"] == 2:
+                    raise RuntimeError("Simulated outcome persistence failure")
+                return await real_audit_repo.record_audit_log(**kwargs)
+
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                side_effect=fail_on_second_audit,
+            ):
+                outcome_fail_res = await client.post(
+                    "/api/v1/dns/domains/allow",
+                    headers=headers,
+                    json={"domain": "pg-outcome-fail.example.test"},
+                )
+            assert outcome_fail_res.status_code == 201
+
+            # 4. Intent write failure: Pi-hole is never called
+            calls_before = len(provider_calls)
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                new=AsyncMock(side_effect=RuntimeError("Simulated intent failure")),
+            ):
+                intent_fail_res = await client.post(
+                    "/api/v1/dns/domains/block",
+                    headers=headers,
+                    json={"domain": "pg-never-called.example.test"},
+                )
+            assert intent_fail_res.status_code == 500
+            assert len(provider_calls) == calls_before
+
+        # Verify durable PostgreSQL rows across all 4 checks
+        async with _postgres_session() as verify_session:
+            all_rows = (
+                await verify_session.execute(
+                    select(AuditLog)
+                    .where(AuditLog.user_id == admin_id)
+                    .order_by(AuditLog.created_at.asc())
+                )
+            ).scalars().all()
+
+            by_action = {}
+            for row in all_rows:
+                by_action.setdefault(row.action, []).append(row)
+
+            # Scenario 1: intent + succeeded outcome
+            assert len(by_action["dns.domain_block"]) == 1
+            assert by_action["dns.domain_block"][0].target_id == "pg-visible.example.test"
+            assert by_action["dns.domain_block"][0].details["phase"] == "intent"
+            assert len(by_action["dns.domain_block.outcome"]) == 1
+            assert by_action["dns.domain_block.outcome"][0].details["outcome"] == "succeeded"
+            assert by_action["dns.domain_block.outcome"][0].details["intent_id"] == str(
+                by_action["dns.domain_block"][0].id
+            )
+
+            # Scenario 2: Pi-hole 503 preserves intent + failed outcome
+            assert len(by_action["dns.enable"]) == 1
+            assert len(by_action["dns.enable.outcome"]) == 1
+            assert by_action["dns.enable.outcome"][0].details["outcome"] == "failed"
+            assert by_action["dns.enable.outcome"][0].details["http_status"] == 503
+
+            # Scenario 3: Outcome failure still kept intent durable and wrote no outcome row
+            assert len(by_action["dns.domain_allow"]) == 1
+            assert (
+                by_action["dns.domain_allow"][0].target_id
+                == "pg-outcome-fail.example.test"
+            )
+            assert "dns.domain_allow.outcome" not in by_action
+    finally:
+        app.dependency_overrides.clear()
+        async with _postgres_session() as cleanup_session:
+            await cleanup_session.execute(
+                delete(AuditLog).where(AuditLog.user_id == admin_id)
+            )
+            user_row = await cleanup_session.get(User, admin_id)
+            if user_row is not None:
+                await cleanup_session.delete(user_row)
+            await cleanup_session.commit()
+
+
 async def test_auth_and_dns_audit_transaction_behavior() -> None:
     """Verify AuthService and DNS routes commit audit logs and roll back on failure."""
     user_id = uuid.uuid4()
@@ -274,12 +439,15 @@ async def test_auth_and_dns_audit_transaction_behavior() -> None:
             ok_dns = await client.post("/api/v1/dns/enable", headers=headers)
             assert ok_dns.status_code == 200
 
+            fake_dns.enabled = False
             with patch(
                 "app.api.v1.dns.record_audit_log",
                 new=AsyncMock(side_effect=RuntimeError("DNS audit failure")),
             ):
                 fail_dns = await client.post("/api/v1/dns/enable", headers=headers)
             assert fail_dns.status_code == 500
+            # Intent audit failure must prevent Pi-hole from being mutated
+            assert fake_dns.enabled is False
 
         async with _postgres_session() as verify_session:
             dns_audits = (
@@ -291,6 +459,19 @@ async def test_auth_and_dns_audit_transaction_behavior() -> None:
                 )
             ).scalars().all()
             assert len(dns_audits) == 1
+            assert dns_audits[0].details.get("phase") == "intent"
+
+            dns_outcomes = (
+                await verify_session.execute(
+                    select(AuditLog).where(
+                        AuditLog.user_id == user_id,
+                        AuditLog.action == "dns.enable.outcome",
+                    )
+                )
+            ).scalars().all()
+            assert len(dns_outcomes) == 1
+            assert dns_outcomes[0].details.get("outcome") == "succeeded"
+            assert dns_outcomes[0].details.get("intent_id") == str(dns_audits[0].id)
     finally:
         app.dependency_overrides.clear()
         async with _postgres_session() as cleanup_session:
@@ -400,6 +581,171 @@ async def test_failed_audit_rolls_back_ip_deactivation() -> None:
                 row = await cleanup_session.get(Device, device_id)
                 if row is not None:
                     await cleanup_session.delete(row)
+            await cleanup_session.execute(
+                delete(AuditLog).where(AuditLog.user_id == admin_id)
+            )
+            user_row = await cleanup_session.get(User, admin_id)
+            if user_row is not None:
+                await cleanup_session.delete(user_row)
+            await cleanup_session.commit()
+
+
+async def test_dns_audit_before_mutation_durable_postgres_lifecycle() -> None:
+    """
+    Prove against live PostgreSQL that:
+    1. A separate DB session already sees the committed intent row *inside* the Pi-hole call.
+    2. Pi-hole failures leave the committed intent + failure outcome durable in PostgreSQL.
+    3. Outcome persistence failures roll back only outcome without erasing the intent row.
+    4. Intent persistence failures prevent Pi-hole execution completely.
+    """
+    admin_id = uuid.uuid4()
+    admin_username = f"pg_dns_tx_{admin_id.hex[:8]}"
+    observed_intents_during_pihole: List[str] = []
+    provider_calls: List[str] = []
+
+    class VerifyingDNSProvider(FakeDNSProvider):
+        async def add_domain_rule(self, domain: str, rule_type: str, **kwargs):  # type: ignore[override]
+            provider_calls.append(f"add:{rule_type}:{domain}")
+            # Query via an independent PostgreSQL connection: only committed rows are visible
+            async with _postgres_session() as reader_session:
+                rows = (
+                    await reader_session.execute(
+                        select(AuditLog).where(
+                            AuditLog.user_id == admin_id,
+                            AuditLog.target_id == domain,
+                        )
+                    )
+                ).scalars().all()
+                observed_intents_during_pihole.extend(r.action for r in rows)
+            return await super().add_domain_rule(
+                domain=domain, rule_type=rule_type, **kwargs
+            )
+
+        async def set_blocking(self, enabled: bool, timer_seconds=None):  # type: ignore[override]
+            provider_calls.append(f"set_blocking:{enabled}")
+            return await super().set_blocking(
+                enabled=enabled, timer_seconds=timer_seconds
+            )
+
+    try:
+        async with _postgres_session() as setup_session:
+            setup_session.add(
+                User(
+                    id=admin_id,
+                    username=admin_username,
+                    password_hash=hash_password("PgDnsTx123!"),
+                    role="admin",
+                    is_active=True,
+                    created_at=datetime.now(timezone.utc),
+                )
+            )
+            await setup_session.commit()
+
+        async def override_db():
+            async with _postgres_session() as s:
+                yield s
+
+        verifying_provider = VerifyingDNSProvider()
+        app.dependency_overrides[get_dns_provider] = lambda: verifying_provider
+        app.dependency_overrides[get_db_session] = override_db
+        token = create_access_token(
+            user_id=str(admin_id), username=admin_username, role="admin"
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Success path: separate PostgreSQL connection sees committed intent mid-call
+            ok_block = await client.post(
+                "/api/v1/dns/domains/block",
+                headers=headers,
+                json={"domain": "pg-visible.example.test"},
+            )
+            assert ok_block.status_code == 201
+            assert observed_intents_during_pihole == ["dns.domain_block"]
+
+            # 2. Pi-hole offline failure: intent remains committed + failed outcome persisted
+            verifying_provider.fail_connection = True
+            fail_enable = await client.post("/api/v1/dns/enable", headers=headers)
+            assert fail_enable.status_code == 503
+            verifying_provider.fail_connection = False
+
+            # 3. Outcome write failure: Pi-hole succeeds (201), intent stays durable, outcome rolled back
+            from app.repositories import audit_repo as real_audit_repo
+
+            calls = {"count": 0}
+
+            async def fail_on_second_audit(**kwargs):
+                calls["count"] += 1
+                if calls["count"] == 2:
+                    raise RuntimeError("Simulated outcome persistence failure")
+                return await real_audit_repo.record_audit_log(**kwargs)
+
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                side_effect=fail_on_second_audit,
+            ):
+                outcome_fail_res = await client.post(
+                    "/api/v1/dns/domains/allow",
+                    headers=headers,
+                    json={"domain": "pg-outcome-fail.example.test"},
+                )
+            assert outcome_fail_res.status_code == 201
+
+            # 4. Intent write failure: Pi-hole is never called
+            calls_before = len(provider_calls)
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                new=AsyncMock(side_effect=RuntimeError("Simulated intent failure")),
+            ):
+                intent_fail_res = await client.post(
+                    "/api/v1/dns/domains/block",
+                    headers=headers,
+                    json={"domain": "pg-never-called.example.test"},
+                )
+            assert intent_fail_res.status_code == 500
+            assert len(provider_calls) == calls_before
+
+        # Verify durable PostgreSQL rows across all 4 checks
+        async with _postgres_session() as verify_session:
+            all_rows = (
+                await verify_session.execute(
+                    select(AuditLog)
+                    .where(AuditLog.user_id == admin_id)
+                    .order_by(AuditLog.created_at.asc())
+                )
+            ).scalars().all()
+
+            by_action = {}
+            for row in all_rows:
+                by_action.setdefault(row.action, []).append(row)
+
+            # Scenario 1: intent + succeeded outcome
+            assert len(by_action["dns.domain_block"]) == 1
+            assert by_action["dns.domain_block"][0].target_id == "pg-visible.example.test"
+            assert by_action["dns.domain_block"][0].details["phase"] == "intent"
+            assert len(by_action["dns.domain_block.outcome"]) == 1
+            assert by_action["dns.domain_block.outcome"][0].details["outcome"] == "succeeded"
+            assert by_action["dns.domain_block.outcome"][0].details["intent_id"] == str(
+                by_action["dns.domain_block"][0].id
+            )
+
+            # Scenario 2: Pi-hole 503 preserves intent + failed outcome
+            assert len(by_action["dns.enable"]) == 1
+            assert len(by_action["dns.enable.outcome"]) == 1
+            assert by_action["dns.enable.outcome"][0].details["outcome"] == "failed"
+            assert by_action["dns.enable.outcome"][0].details["http_status"] == 503
+
+            # Scenario 3: Outcome failure still kept intent durable and wrote no outcome row
+            assert len(by_action["dns.domain_allow"]) == 1
+            assert (
+                by_action["dns.domain_allow"][0].target_id
+                == "pg-outcome-fail.example.test"
+            )
+            assert "dns.domain_allow.outcome" not in by_action
+    finally:
+        app.dependency_overrides.clear()
+        async with _postgres_session() as cleanup_session:
             await cleanup_session.execute(
                 delete(AuditLog).where(AuditLog.user_id == admin_id)
             )

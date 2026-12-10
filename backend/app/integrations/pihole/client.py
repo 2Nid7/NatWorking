@@ -40,8 +40,9 @@ from app.integrations.pihole.exceptions import (
     PiholeAuthError,
     PiholeConnectionError,
     PiholeError,
+    PiholeNotFoundError,
 )
-from app.schemas.dns import validate_domain_value
+from app.schemas.dns import validate_domain_value, validate_list_address
 
 logger = logging.getLogger(__name__)
 
@@ -284,17 +285,7 @@ def _validate_domain_for_kind(domain: str, kind: Literal["exact", "regex"]) -> s
 
 def _validate_list_address(address: str) -> str:
     """Validate an HTTP/HTTPS filter list subscription URL safely."""
-    if not isinstance(address, str):
-        raise ValueError("Filter list address must be a string.")
-    cleaned = address.strip()
-    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
-        raise ValueError("Filter list address cannot be empty or contain whitespace.")
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        raise ValueError(
-            f"Invalid filter list URL {address!r}. Expected an http:// or https:// URL."
-        )
-    return cleaned
+    return validate_list_address(address)
 
 
 def _parse_group_ids(raw_groups: Any) -> List[int]:
@@ -967,7 +958,7 @@ class PiholeV6Adapter(DNSProvider):
                 allow_404=True,
             )
             if get_resp.status_code == 404:
-                raise PiholeError(
+                raise PiholeNotFoundError(
                     f"Pi-hole domain rule '{validated_domain}' ({validated_type}/{validated_kind}) was not found."
                 )
             get_data = _parse_json_dict(
@@ -978,7 +969,7 @@ class PiholeV6Adapter(DNSProvider):
             if not isinstance(existing_rows, list) or not existing_rows or not isinstance(
                 existing_rows[0], dict
             ):
-                raise PiholeError(
+                raise PiholeNotFoundError(
                     f"Pi-hole domain rule '{validated_domain}' ({validated_type}/{validated_kind}) was not found."
                 )
             existing = self._parse_domain_rule(
@@ -1010,7 +1001,12 @@ class PiholeV6Adapter(DNSProvider):
             "PUT",
             f"/api/domains/{validated_type}/{validated_kind}/{encoded_domain}",
             json_body=body,
+            allow_404=True,
         )
+        if response.status_code == 404:
+            raise PiholeNotFoundError(
+                f"Pi-hole domain rule '{validated_domain}' ({validated_type}/{validated_kind}) was not found."
+            )
         data = _parse_json_dict(
             response, f"PUT /api/domains/{validated_type}/{validated_kind}"
         )
@@ -1433,7 +1429,7 @@ class PiholeV6Adapter(DNSProvider):
         if groups is None or comment is _UNSET or enabled is None:
             existing = await self._get_filter_list(validated_address, validated_type)
             if existing is None:
-                raise PiholeError(
+                raise PiholeNotFoundError(
                     f"Pi-hole {validated_type} list '{validated_address}' was not found."
                 )
 
@@ -1462,7 +1458,12 @@ class PiholeV6Adapter(DNSProvider):
             f"/api/lists/{encoded_address}",
             params={"type": validated_type},
             json_body=body,
+            allow_404=True,
         )
+        if response.status_code == 404:
+            raise PiholeNotFoundError(
+                f"Pi-hole {validated_type} list '{validated_address}' was not found."
+            )
         data = _parse_json_dict(response, "PUT /api/lists/{list}")
         _check_processed_errors(data, "PUT /api/lists")
 

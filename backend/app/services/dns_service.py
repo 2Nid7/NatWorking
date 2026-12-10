@@ -7,9 +7,9 @@ response schemas, keeping HTTP routes concise and focused on request handling.
 
 import asyncio
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Any, Literal, Optional, Sequence
 
-from app.integrations.pihole.base import DNSProvider
+from app.integrations.pihole.base import _UNSET, DNSProvider, PiholeFilterList
 from app.schemas.dns import (
     DNSHealthResponse,
     DNSQueryEntryResponse,
@@ -22,6 +22,8 @@ from app.schemas.dns import (
     DNSTopDomainsResponse,
     DomainRuleListResponse,
     DomainRuleResponse,
+    FilterListListResponse,
+    FilterListResponse,
     GravityRefreshResponse,
 )
 
@@ -235,6 +237,34 @@ class DNSService:
             enabled=rule.enabled,
         )
 
+    async def update_domain_rule(
+        self,
+        domain: str,
+        rule_type: Literal["allow", "deny"],
+        enabled: Optional[bool] = None,
+        comment: Any = _UNSET,
+    ) -> DomainRuleResponse:
+        """
+        Update an exact allow or deny domain rule while preserving omitted fields.
+
+        Passes `_UNSET` when `comment` was omitted so the Pi-hole adapter keeps
+        any existing comment intact instead of clearing it.
+        """
+        rule = await self._provider.update_domain_rule(
+            domain=domain,
+            rule_type=rule_type,
+            kind="exact",
+            comment=comment,
+            enabled=enabled,
+        )
+        return DomainRuleResponse(
+            domain=rule.domain,
+            rule_type=rule.rule_type,
+            kind=rule.kind,
+            comment=rule.comment,
+            enabled=rule.enabled,
+        )
+
     async def remove_domain_rule(
         self, domain: str, rule_type: Literal["allow", "deny"]
     ) -> bool:
@@ -247,3 +277,74 @@ class DNSService:
         """Trigger a Pi-hole Gravity update and return a clean confirmation."""
         summary_line = await self._provider.trigger_gravity_update()
         return GravityRefreshResponse(status="ok", message=summary_line)
+
+    @staticmethod
+    def _to_filter_list_response(entry: PiholeFilterList) -> FilterListResponse:
+        """Convert normalized `PiholeFilterList` dataclass into API schema."""
+        return FilterListResponse(
+            id=entry.id,
+            address=entry.address,
+            type=entry.list_type,
+            comment=entry.comment,
+            groups=list(entry.groups),
+            enabled=entry.enabled,
+        )
+
+    async def list_filter_lists(
+        self, list_type: Optional[Literal["allow", "block"]] = None
+    ) -> FilterListListResponse:
+        """List Pi-hole blocklist and/or allowlist subscriptions."""
+        entries = await self._provider.list_filter_lists(list_type=list_type)
+        return FilterListListResponse(
+            lists=[self._to_filter_list_response(entry) for entry in entries]
+        )
+
+    async def create_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+        groups: Optional[Sequence[int]] = None,
+        comment: Optional[str] = None,
+        enabled: bool = True,
+    ) -> FilterListResponse:
+        """Create a Pi-hole blocklist or allowlist subscription."""
+        created = await self._provider.create_filter_list(
+            address=address,
+            list_type=list_type,
+            groups=groups,
+            comment=comment,
+            enabled=enabled,
+        )
+        return self._to_filter_list_response(created)
+
+    async def update_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+        groups: Optional[Sequence[int]] = None,
+        comment: Any = _UNSET,
+        enabled: Optional[bool] = None,
+    ) -> FilterListResponse:
+        """
+        Update an existing filter list subscription while preserving omitted fields.
+
+        Passes `_UNSET` when `comment` was omitted so existing comments remain intact.
+        """
+        updated = await self._provider.update_filter_list(
+            address=address,
+            list_type=list_type,
+            groups=groups,
+            comment=comment,
+            enabled=enabled,
+        )
+        return self._to_filter_list_response(updated)
+
+    async def delete_filter_list(
+        self,
+        address: str,
+        list_type: Literal["allow", "block"] = "block",
+    ) -> bool:
+        """Delete a Pi-hole filter list subscription. Returns False if not found."""
+        return await self._provider.delete_filter_list(
+            address=address, list_type=list_type
+        )

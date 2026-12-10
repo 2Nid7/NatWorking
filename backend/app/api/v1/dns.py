@@ -9,19 +9,21 @@ block/allow domain rules while committing PostgreSQL audit logs safely.
 
 from datetime import datetime
 import logging
-from typing import Any, Dict, Optional, Union
+from typing import Any, Awaitable, Callable, Dict, Literal, Optional, TypeVar, Union
+import uuid
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
 from app.core.network_validators import normalize_and_validate_ip
 from app.db.session import get_db_session
-from app.integrations.pihole.base import DNSProvider, DNSQueryRecord
+from app.integrations.pihole.base import _UNSET, DNSProvider, DNSQueryRecord
 from app.integrations.pihole.client import pihole_adapter
 from app.integrations.pihole.exceptions import (
     PiholeAuthError,
     PiholeConnectionError,
     PiholeError,
+    PiholeNotFoundError,
 )
 from app.models.user import User
 from app.repositories.audit_repo import record_audit_log
@@ -38,6 +40,12 @@ from app.schemas.dns import (
     DomainRuleListResponse,
     DomainRuleRequest,
     DomainRuleResponse,
+    DomainRuleUpdateRequest,
+    FilterListDeleteRequest,
+    FilterListListResponse,
+    FilterListRequest,
+    FilterListResponse,
+    FilterListUpdateRequest,
     GravityRefreshResponse,
     validate_domain_value,
 )
@@ -79,6 +87,11 @@ def get_dns_activity_service(
 
 def _map_pihole_error(exc: PiholeError) -> HTTPException:
     """Translate internal Pi-hole exceptions into clear HTTP responses."""
+    if isinstance(exc, PiholeNotFoundError):
+        return HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
     if isinstance(exc, PiholeAuthError):
         return HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -148,32 +161,204 @@ def _validate_aware_datetime(
     return value
 
 
-async def _commit_dns_audit(
+_AUDIT_TARGET_ID_MAX_LEN = 120
+_MutationResult = TypeVar("_MutationResult")
+
+
+def _clamp_audit_target_id(raw_target_id: Optional[str]) -> Optional[str]:
+    """Clamp `target_id` to `AuditLog.target_id` length (120 chars) safely."""
+    if raw_target_id is None:
+        return None
+    return raw_target_id[:_AUDIT_TARGET_ID_MAX_LEN]
+
+
+def _format_pihole_outcome_error(exc: PiholeError) -> Dict[str, Any]:
+    """Build sanitized failure outcome metadata without exposing secrets or raw responses."""
+    mapped = _map_pihole_error(exc)
+    return {
+        "error_type": type(exc).__name__,
+        "http_status": mapped.status_code,
+    }
+
+
+async def _record_dns_outcome(
+    session: AsyncSession,
+    admin_id: uuid.UUID,
+    action: str,
+    target_type: str,
+    target_id: Optional[str],
+    intent_id: Optional[str],
+    outcome: Literal["succeeded", "failed", "not_found"],
+    outcome_details: Dict[str, Any],
+) -> None:
+    """
+    Append an immutable outcome audit row in its own transaction.
+
+    Failures are rolled back and logged safely without disturbing the already-
+    committed audit intent row or masking the Pi-hole operation outcome.
+    """
+    payload: Dict[str, Any] = {
+        **outcome_details,
+        "phase": "outcome",
+        "outcome": outcome,
+    }
+    if intent_id is not None:
+        payload["intent_id"] = intent_id
+
+    try:
+        await record_audit_log(
+            session=session,
+            action=f"{action}.outcome",
+            target_type=target_type,
+            user_id=admin_id,
+            target_id=_clamp_audit_target_id(target_id),
+            details=payload,
+        )
+        await session.commit()
+    except Exception:
+        try:
+            await session.rollback()
+        except Exception:
+            logger.exception(
+                "Failed to roll back DNS audit outcome '%s.outcome' for intent '%s'.",
+                action,
+                intent_id,
+            )
+        else:
+            logger.exception(
+                "Failed to commit DNS audit outcome '%s.outcome' for intent '%s'.",
+                action,
+                intent_id,
+            )
+
+
+async def _execute_audited_pihole_mutation(
     session: AsyncSession,
     admin_user: User,
     action: str,
     target_type: str,
     target_id: str,
-    details: Dict[str, Any],
-) -> None:
-    """Stage an audit row via `record_audit_log` and commit the session cleanly."""
+    intent_details: Dict[str, Any],
+    operation: Callable[[], Awaitable[_MutationResult]],
+    outcome_details_fn: Optional[Callable[[_MutationResult], Dict[str, Any]]] = None,
+    resolved_target_id_fn: Optional[Callable[[_MutationResult], str]] = None,
+    missing_detail: Optional[str] = None,
+) -> _MutationResult:
+    """
+    Enforce audit-before-mutation for external Pi-hole write operations.
+
+    Execution sequence:
+        1. Stage and durably commit the audit-intent row in PostgreSQL.
+        2. Abort with HTTP 500 before touching Pi-hole if intent persistence fails.
+        3. Execute the external Pi-hole mutation via `operation()`.
+        4. Record an append-only `.outcome` row (`succeeded`, `not_found`, or `failed`).
+    """
+    admin_id = admin_user.id
+    safe_target_id = _clamp_audit_target_id(target_id)
+    intent_payload: Dict[str, Any] = {**intent_details, "phase": "intent"}
+
     try:
-        await record_audit_log(
+        intent_entry = await record_audit_log(
             session=session,
             action=action,
             target_type=target_type,
-            user_id=admin_user.id,
-            target_id=target_id,
-            details=details,
+            user_id=admin_id,
+            target_id=safe_target_id,
+            details=intent_payload,
+        )
+        raw_intent_id = getattr(intent_entry, "id", None)
+        intent_id: Optional[str] = (
+            str(raw_intent_id)
+            if isinstance(raw_intent_id, (uuid.UUID, str, int))
+            else None
         )
         await session.commit()
     except Exception as exc:
-        await session.rollback()
-        logger.exception("Failed to commit DNS audit log '%s'.", action)
+        try:
+            await session.rollback()
+        except Exception:
+            logger.exception(
+                "Failed to roll back failed DNS audit intent '%s'.", action
+            )
+        logger.exception("Failed to commit DNS audit intent '%s'.", action)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to persist audit record.",
         ) from exc
+
+    try:
+        result = await operation()
+    except PiholeError as exc:
+        mapped_exc = _map_pihole_error(exc)
+        outcome_name: Literal["not_found", "failed"] = (
+            "not_found" if isinstance(exc, PiholeNotFoundError) else "failed"
+        )
+        await _record_dns_outcome(
+            session=session,
+            admin_id=admin_id,
+            action=action,
+            target_type=target_type,
+            target_id=safe_target_id,
+            intent_id=intent_id,
+            outcome=outcome_name,
+            outcome_details=_format_pihole_outcome_error(exc),
+        )
+        raise mapped_exc from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during Pi-hole operation '%s'.", action)
+        await _record_dns_outcome(
+            session=session,
+            admin_id=admin_id,
+            action=action,
+            target_type=target_type,
+            target_id=safe_target_id,
+            intent_id=intent_id,
+            outcome="failed",
+            outcome_details={
+                "error_type": type(exc).__name__,
+                "http_status": status.HTTP_500_INTERNAL_SERVER_ERROR,
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="DNS operation failed due to an unexpected internal error.",
+        ) from exc
+
+    if missing_detail is not None and result is False:
+        await _record_dns_outcome(
+            session=session,
+            admin_id=admin_id,
+            action=action,
+            target_type=target_type,
+            target_id=safe_target_id,
+            intent_id=intent_id,
+            outcome="not_found",
+            outcome_details={"http_status": status.HTTP_404_NOT_FOUND},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=missing_detail,
+        )
+
+    final_target_id = (
+        _clamp_audit_target_id(resolved_target_id_fn(result))
+        if resolved_target_id_fn is not None
+        else safe_target_id
+    )
+    success_details = (
+        outcome_details_fn(result) if outcome_details_fn is not None else {}
+    )
+    await _record_dns_outcome(
+        session=session,
+        admin_id=admin_id,
+        action=action,
+        target_type=target_type,
+        target_id=final_target_id,
+        intent_id=intent_id,
+        outcome="succeeded",
+        outcome_details=success_details,
+    )
+    return result
 
 
 @router.get(
@@ -375,21 +560,20 @@ async def enable_dns_blocking(
     session: AsyncSession = Depends(get_db_session),
     service: DNSService = Depends(get_dns_service),
 ) -> DNSStatusResponse:
-    """Enable DNS blocking in Pi-hole and record an audit log entry."""
-    try:
-        result = await service.set_blocking(enabled=True)
-    except PiholeError as exc:
-        raise _map_pihole_error(exc) from exc
-
-    await _commit_dns_audit(
+    """Persist audit intent, enable DNS blocking in Pi-hole, and record outcome."""
+    return await _execute_audited_pihole_mutation(
         session=session,
         admin_user=admin_user,
         action="dns.enable",
         target_type="dns_engine",
         target_id="pihole",
-        details={"enabled": True},
+        intent_details={"enabled": True},
+        operation=lambda: service.set_blocking(enabled=True),
+        outcome_details_fn=lambda res: {
+            "enabled": res.enabled,
+            "timer_seconds": res.timer_seconds,
+        },
     )
-    return result
 
 
 @router.post(
@@ -403,22 +587,21 @@ async def disable_dns_blocking(
     session: AsyncSession = Depends(get_db_session),
     service: DNSService = Depends(get_dns_service),
 ) -> DNSStatusResponse:
-    """Disable DNS blocking indefinitely or for `duration_seconds`."""
+    """Persist audit intent, pause/disable DNS blocking, and record outcome."""
     duration = payload.duration_seconds if payload else None
-    try:
-        result = await service.set_blocking(enabled=False, duration_seconds=duration)
-    except PiholeError as exc:
-        raise _map_pihole_error(exc) from exc
-
-    await _commit_dns_audit(
+    return await _execute_audited_pihole_mutation(
         session=session,
         admin_user=admin_user,
         action="dns.disable",
         target_type="dns_engine",
         target_id="pihole",
-        details={"enabled": False, "duration_seconds": duration},
+        intent_details={"enabled": False, "duration_seconds": duration},
+        operation=lambda: service.set_blocking(enabled=False, duration_seconds=duration),
+        outcome_details_fn=lambda res: {
+            "enabled": res.enabled,
+            "timer_seconds": res.timer_seconds,
+        },
     )
-    return result
 
 
 @router.post(
@@ -432,27 +615,26 @@ async def toggle_dns_blocking(
     session: AsyncSession = Depends(get_db_session),
     service: DNSService = Depends(get_dns_service),
 ) -> DNSStatusResponse:
-    """Enable DNS filtering or pause it (optionally for `duration_seconds`)."""
-    try:
-        result = await service.set_blocking(
-            enabled=payload.enabled,
-            duration_seconds=payload.duration_seconds,
-        )
-    except PiholeError as exc:
-        raise _map_pihole_error(exc) from exc
-
-    await _commit_dns_audit(
+    """Persist audit intent, toggle DNS filtering, and record outcome."""
+    return await _execute_audited_pihole_mutation(
         session=session,
         admin_user=admin_user,
         action="dns.toggle",
         target_type="dns_engine",
         target_id="pihole",
-        details={
+        intent_details={
             "enabled": payload.enabled,
             "duration_seconds": payload.duration_seconds,
         },
+        operation=lambda: service.set_blocking(
+            enabled=payload.enabled,
+            duration_seconds=payload.duration_seconds,
+        ),
+        outcome_details_fn=lambda res: {
+            "enabled": res.enabled,
+            "timer_seconds": res.timer_seconds,
+        },
     )
-    return result
 
 
 @router.post(
@@ -465,21 +647,17 @@ async def refresh_gravity(
     session: AsyncSession = Depends(get_db_session),
     service: DNSService = Depends(get_dns_service),
 ) -> GravityRefreshResponse:
-    """Trigger Pi-hole to re-download and compile active blocklists."""
-    try:
-        result = await service.refresh_gravity()
-    except PiholeError as exc:
-        raise _map_pihole_error(exc) from exc
-
-    await _commit_dns_audit(
+    """Persist audit intent, trigger Pi-hole Gravity compilation, and record outcome."""
+    return await _execute_audited_pihole_mutation(
         session=session,
         admin_user=admin_user,
         action="dns.gravity_refresh",
         target_type="dns_engine",
         target_id="pihole",
-        details={"message": result.message},
+        intent_details={},
+        operation=service.refresh_gravity,
+        outcome_details_fn=lambda res: {"message": res.message},
     )
-    return result
 
 
 @router.get(
@@ -510,25 +688,30 @@ async def block_domain(
     session: AsyncSession = Depends(get_db_session),
     service: DNSService = Depends(get_dns_service),
 ) -> DomainRuleResponse:
-    """Create an exact deny rule in Pi-hole and record an audit log entry."""
-    try:
-        rule = await service.add_domain_rule(
-            domain=payload.domain,
-            rule_type="deny",
-            comment=payload.comment,
-        )
-    except PiholeError as exc:
-        raise _map_pihole_error(exc) from exc
-
-    await _commit_dns_audit(
+    """Persist audit intent, create exact deny rule in Pi-hole, and record outcome."""
+    return await _execute_audited_pihole_mutation(
         session=session,
         admin_user=admin_user,
         action="dns.domain_block",
         target_type="domain_rule",
-        target_id=rule.domain,
-        details={"rule_type": "deny", "comment": payload.comment},
+        target_id=payload.domain,
+        intent_details={
+            "domain": payload.domain,
+            "rule_type": "deny",
+            "comment": payload.comment,
+        },
+        operation=lambda: service.add_domain_rule(
+            domain=payload.domain,
+            rule_type="deny",
+            comment=payload.comment,
+        ),
+        resolved_target_id_fn=lambda rule: rule.domain,
+        outcome_details_fn=lambda rule: {
+            "domain": rule.domain,
+            "rule_type": rule.rule_type,
+            "enabled": rule.enabled,
+        },
     )
-    return rule
 
 
 @router.delete(
@@ -542,26 +725,19 @@ async def unblock_domain(
     session: AsyncSession = Depends(get_db_session),
     service: DNSService = Depends(get_dns_service),
 ) -> Response:
-    """Delete an exact deny rule from Pi-hole; returns 404 if rule does not exist."""
+    """Persist audit intent, delete exact deny rule from Pi-hole, and record outcome."""
     clean_domain = _validate_path_domain(domain)
-    try:
-        removed = await service.remove_domain_rule(domain=clean_domain, rule_type="deny")
-    except PiholeError as exc:
-        raise _map_pihole_error(exc) from exc
-
-    if not removed:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Blocked domain rule '{clean_domain}' not found.",
-        )
-
-    await _commit_dns_audit(
+    await _execute_audited_pihole_mutation(
         session=session,
         admin_user=admin_user,
         action="dns.domain_unblock",
         target_type="domain_rule",
         target_id=clean_domain,
-        details={"rule_type": "deny"},
+        intent_details={"domain": clean_domain, "rule_type": "deny"},
+        operation=lambda: service.remove_domain_rule(
+            domain=clean_domain, rule_type="deny"
+        ),
+        missing_detail=f"Blocked domain rule '{clean_domain}' not found.",
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -594,25 +770,30 @@ async def allow_domain(
     session: AsyncSession = Depends(get_db_session),
     service: DNSService = Depends(get_dns_service),
 ) -> DomainRuleResponse:
-    """Create an exact allowlist rule in Pi-hole and record an audit log entry."""
-    try:
-        rule = await service.add_domain_rule(
-            domain=payload.domain,
-            rule_type="allow",
-            comment=payload.comment,
-        )
-    except PiholeError as exc:
-        raise _map_pihole_error(exc) from exc
-
-    await _commit_dns_audit(
+    """Persist audit intent, create exact allowlist rule in Pi-hole, and record outcome."""
+    return await _execute_audited_pihole_mutation(
         session=session,
         admin_user=admin_user,
         action="dns.domain_allow",
         target_type="domain_rule",
-        target_id=rule.domain,
-        details={"rule_type": "allow", "comment": payload.comment},
+        target_id=payload.domain,
+        intent_details={
+            "domain": payload.domain,
+            "rule_type": "allow",
+            "comment": payload.comment,
+        },
+        operation=lambda: service.add_domain_rule(
+            domain=payload.domain,
+            rule_type="allow",
+            comment=payload.comment,
+        ),
+        resolved_target_id_fn=lambda rule: rule.domain,
+        outcome_details_fn=lambda rule: {
+            "domain": rule.domain,
+            "rule_type": rule.rule_type,
+            "enabled": rule.enabled,
+        },
     )
-    return rule
 
 
 @router.delete(
@@ -626,25 +807,228 @@ async def unallow_domain(
     session: AsyncSession = Depends(get_db_session),
     service: DNSService = Depends(get_dns_service),
 ) -> Response:
-    """Delete an exact allowlist rule from Pi-hole; returns 404 if absent."""
+    """Persist audit intent, delete exact allowlist rule from Pi-hole, and record outcome."""
     clean_domain = _validate_path_domain(domain)
-    try:
-        removed = await service.remove_domain_rule(domain=clean_domain, rule_type="allow")
-    except PiholeError as exc:
-        raise _map_pihole_error(exc) from exc
-
-    if not removed:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Allowed domain rule '{clean_domain}' not found.",
-        )
-
-    await _commit_dns_audit(
+    await _execute_audited_pihole_mutation(
         session=session,
         admin_user=admin_user,
         action="dns.domain_unallow",
         target_type="domain_rule",
         target_id=clean_domain,
-        details={"rule_type": "allow"},
+        intent_details={"domain": clean_domain, "rule_type": "allow"},
+        operation=lambda: service.remove_domain_rule(
+            domain=clean_domain, rule_type="allow"
+        ),
+        missing_detail=f"Allowed domain rule '{clean_domain}' not found.",
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.patch(
+    "/domains/{rule_type}/{domain}",
+    response_model=DomainRuleResponse,
+    summary="Update an exact block or allow domain rule",
+)
+async def update_domain_rule(
+    rule_type: Literal["block", "allow"],
+    domain: str,
+    payload: DomainRuleUpdateRequest,
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> DomainRuleResponse:
+    """
+    Update `enabled` and/or `comment` for an existing exact Pi-hole domain rule.
+
+    Distinguishes omitted fields from explicitly supplied values via
+    `payload.model_fields_set` so unrequested fields remain intact.
+    """
+    clean_domain = _validate_path_domain(domain)
+    provider_rule_type: Literal["allow", "deny"] = (
+        "deny" if rule_type == "block" else "allow"
+    )
+    # Pass `_UNSET` when `comment` was omitted so the adapter preserves it.
+    comment_arg: Any = (
+        payload.comment if "comment" in payload.model_fields_set else _UNSET
+    )
+    enabled_arg: Optional[bool] = (
+        payload.enabled if "enabled" in payload.model_fields_set else None
+    )
+
+    audit_details: Dict[str, Any] = {
+        "domain": clean_domain,
+        "rule_type": provider_rule_type,
+    }
+    if "enabled" in payload.model_fields_set:
+        audit_details["enabled"] = payload.enabled
+    if "comment" in payload.model_fields_set:
+        audit_details["comment"] = payload.comment
+
+    return await _execute_audited_pihole_mutation(
+        session=session,
+        admin_user=admin_user,
+        action="dns.domain_update",
+        target_type="domain_rule",
+        target_id=clean_domain,
+        intent_details=audit_details,
+        operation=lambda: service.update_domain_rule(
+            domain=clean_domain,
+            rule_type=provider_rule_type,
+            enabled=enabled_arg,
+            comment=comment_arg,
+        ),
+        resolved_target_id_fn=lambda updated: updated.domain,
+        outcome_details_fn=lambda updated: {
+            "domain": updated.domain,
+            "rule_type": updated.rule_type,
+            "enabled": updated.enabled,
+        },
+    )
+
+
+@router.get(
+    "/lists",
+    response_model=FilterListListResponse,
+    summary="List Pi-hole blocklist and allowlist subscriptions",
+)
+async def list_filter_lists(
+    list_type: Optional[Literal["allow", "block"]] = Query(default=None, alias="type"),
+    _admin: User = Depends(require_admin),
+    service: DNSService = Depends(get_dns_service),
+) -> FilterListListResponse:
+    """List Pi-hole filter list subscriptions, optionally filtered by `type`."""
+    try:
+        return await service.list_filter_lists(list_type=list_type)
+    except PiholeError as exc:
+        raise _map_pihole_error(exc) from exc
+
+
+@router.post(
+    "/lists",
+    response_model=FilterListResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Add a Pi-hole filter list subscription",
+)
+async def create_filter_list(
+    payload: FilterListRequest,
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> FilterListResponse:
+    """Persist audit intent, subscribe Pi-hole to filter list, and record outcome."""
+    return await _execute_audited_pihole_mutation(
+        session=session,
+        admin_user=admin_user,
+        action="dns.list_create",
+        target_type="filter_list",
+        target_id=payload.address,
+        intent_details={
+            "address": payload.address,
+            "type": payload.type,
+            "groups": payload.groups,
+            "enabled": payload.enabled,
+            "comment": payload.comment,
+        },
+        operation=lambda: service.create_filter_list(
+            address=payload.address,
+            list_type=payload.type,
+            groups=payload.groups,
+            comment=payload.comment,
+            enabled=payload.enabled,
+        ),
+        resolved_target_id_fn=lambda created: created.address,
+        outcome_details_fn=lambda created: {
+            "id": created.id,
+            "address": created.address,
+            "type": created.type,
+            "groups": created.groups,
+            "enabled": created.enabled,
+        },
+    )
+
+
+@router.patch(
+    "/lists",
+    response_model=FilterListResponse,
+    summary="Update an existing Pi-hole filter list subscription",
+)
+async def update_filter_list(
+    payload: FilterListUpdateRequest,
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+) -> FilterListResponse:
+    """
+    Update an existing filter list subscription while preserving omitted fields.
+
+    Accepts `address` and `type` in the JSON body so subscription URLs never pass
+    through raw URL path segments.
+    """
+    comment_arg: Any = (
+        payload.comment if "comment" in payload.model_fields_set else _UNSET
+    )
+    groups_arg = payload.groups if "groups" in payload.model_fields_set else None
+    enabled_arg = payload.enabled if "enabled" in payload.model_fields_set else None
+
+    audit_details: Dict[str, Any] = {
+        "address": payload.address,
+        "type": payload.type,
+    }
+    if "enabled" in payload.model_fields_set:
+        audit_details["enabled"] = payload.enabled
+    if "comment" in payload.model_fields_set:
+        audit_details["comment"] = payload.comment
+    if "groups" in payload.model_fields_set:
+        audit_details["groups"] = payload.groups
+
+    return await _execute_audited_pihole_mutation(
+        session=session,
+        admin_user=admin_user,
+        action="dns.list_update",
+        target_type="filter_list",
+        target_id=payload.address,
+        intent_details=audit_details,
+        operation=lambda: service.update_filter_list(
+            address=payload.address,
+            list_type=payload.type,
+            groups=groups_arg,
+            comment=comment_arg,
+            enabled=enabled_arg,
+        ),
+        resolved_target_id_fn=lambda updated: updated.address,
+        outcome_details_fn=lambda updated: {
+            "id": updated.id,
+            "address": updated.address,
+            "type": updated.type,
+            "groups": updated.groups,
+            "enabled": updated.enabled,
+        },
+    )
+
+
+@router.delete(
+    "/lists",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a Pi-hole filter list subscription",
+)
+async def delete_filter_list(
+    admin_user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+    service: DNSService = Depends(get_dns_service),
+    payload: FilterListDeleteRequest = Body(...),
+) -> Response:
+    """Persist audit intent, delete filter list subscription from Pi-hole, and record outcome."""
+    await _execute_audited_pihole_mutation(
+        session=session,
+        admin_user=admin_user,
+        action="dns.list_delete",
+        target_type="filter_list",
+        target_id=payload.address,
+        intent_details={"address": payload.address, "type": payload.type},
+        operation=lambda: service.delete_filter_list(
+            address=payload.address,
+            list_type=payload.type,
+        ),
+        missing_detail=f"Filter {payload.type} list '{payload.address}' was not found.",
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
