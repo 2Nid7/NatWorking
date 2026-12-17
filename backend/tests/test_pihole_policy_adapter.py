@@ -600,3 +600,107 @@ async def test_pihole_policy_adapter_validation_error_safety_and_no_secret_leaka
         assert "secret-csrf-xyz" not in combined_text
     finally:
         await err_adapter.close()
+
+
+async def test_pihole_adapter_rejects_unsafe_filter_list_urls_before_http() -> None:
+    """
+    Adapter enforces strict HTTPS on `create_filter_list`, rejects malformed/credential
+    URLs before HTTP on all methods, rejects unsubscribed legacy URLs before PUT/DELETE,
+    and permits updating/deleting an existing legacy HTTP subscription.
+    """
+    legacy_url = "http://legacy.example.org/hosts.txt"
+    encoded_legacy = "http%3A%2F%2Flegacy.example.org%2Fhosts.txt"
+    requests_seen: List[Tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/auth" and request.method == "POST":
+            return httpx.Response(
+                200, json={"session": {"valid": True, "sid": "sid-l2", "csrf": "csrf-l2"}}
+            )
+        if request.url.path == "/api/auth" and request.method == "DELETE":
+            return httpx.Response(204)
+
+        wire_path = request.url.raw_path.decode("ascii").split("?", 1)[0]
+        requests_seen.append((request.method, wire_path))
+
+        if wire_path == f"/api/lists/{encoded_legacy}" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "lists": [
+                        {
+                            "id": 77,
+                            "address": legacy_url,
+                            "type": "block",
+                            "comment": "Old list",
+                            "groups": [0],
+                            "enabled": True,
+                        }
+                    ]
+                },
+            )
+        if wire_path == f"/api/lists/{encoded_legacy}" and request.method == "PUT":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "lists": [
+                        {
+                            "id": 77,
+                            "address": legacy_url,
+                            "type": body["type"],
+                            "comment": body["comment"],
+                            "groups": body["groups"],
+                            "enabled": body["enabled"],
+                        }
+                    ]
+                },
+            )
+        if wire_path == f"/api/lists/{encoded_legacy}" and request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    adapter = _make_mock_adapter(handler)
+    try:
+        # 1. Create rejects all unsafe URLs before HTTP
+        for bad_url in (
+            "http://example.org/hosts.txt",
+            "https://localhost/hosts.txt",
+            "https://127.0.0.1/hosts.txt",
+            "https://[::ffff:127.0.0.1]/hosts.txt",
+            "https://user:pass@example.org/hosts.txt",
+        ):
+            with pytest.raises(ValueError):
+                await adapter.create_filter_list(bad_url)
+        assert requests_seen == []
+
+        # 2. Update/Delete reject malformed/credential/non-HTTP(S) URLs before HTTP
+        for bad_syntax in (
+            "ftp://example.org/hosts.txt",
+            "https://user:pass@example.org/hosts.txt",
+            "https://example.org:0/hosts.txt",
+        ):
+            with pytest.raises(ValueError):
+                await adapter.update_filter_list(bad_syntax, enabled=False)
+            with pytest.raises(ValueError):
+                await adapter.delete_filter_list(bad_syntax)
+        assert requests_seen == []
+
+        # 3. Unsubscribed arbitrary HTTP / restricted URLs are rejected after GET lookup
+        #    without ever issuing PUT or DELETE
+        with pytest.raises(ValueError):
+            await adapter.update_filter_list("http://arbitrary.example/hosts.txt", enabled=False)
+        with pytest.raises(ValueError):
+            await adapter.delete_filter_list("http://arbitrary.example/hosts.txt")
+        assert all(method == "GET" for method, _path in requests_seen)
+
+        # 4. Existing legacy HTTP subscription can be updated and deleted safely
+        requests_seen.clear()
+        updated = await adapter.update_filter_list(legacy_url, enabled=False)
+        assert updated.address == legacy_url
+        assert updated.enabled is False
+        assert await adapter.delete_filter_list(legacy_url) is True
+        assert ("PUT", f"/api/lists/{encoded_legacy}") in requests_seen
+        assert ("DELETE", f"/api/lists/{encoded_legacy}") in requests_seen
+    finally:
+        await adapter.close()

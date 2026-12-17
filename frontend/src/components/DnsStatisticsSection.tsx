@@ -11,19 +11,10 @@ import type {
   DNSTopDomainItem,
   DNSTopDomainsResponse,
 } from "../types/dns";
+import { extractErrorMessage } from "../utils/errors";
 import { StatusCard } from "./StatusCard";
 
 export const DEFAULT_TOP_COUNT = 10;
-
-/**
- * Extract a readable message from a rejected Promise reason.
- */
-function extractErrorMessage(reason: unknown, fallback: string): string {
-  if (reason instanceof Error && reason.message.trim().length > 0) {
-    return reason.message;
-  }
-  return fallback;
-}
 
 /**
  * Format a top client entry with `name` as primary text when nonblank, falling back

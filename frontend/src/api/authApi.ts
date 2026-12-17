@@ -1,5 +1,11 @@
 import { apiRequest } from "./client";
-import type { LoginPayload, TokenResponse, UserProfile } from "../types/auth";
+import type {
+  LoginPayload,
+  MessageResponse,
+  PasswordChangePayload,
+  TokenResponse,
+  UserProfile,
+} from "../types/auth";
 
 /**
  * Authenticate administrator credentials and receive an access token + HttpOnly refresh cookie.
@@ -34,4 +40,16 @@ export async function logout(): Promise<{ message: string }> {
  */
 export async function fetchCurrentUser(): Promise<UserProfile> {
   return apiRequest<UserProfile>("/api/v1/auth/me");
+}
+
+/**
+ * Update the currently authenticated user's password via `PUT /api/v1/auth/password`.
+ */
+export async function changePassword(
+  payload: PasswordChangePayload
+): Promise<MessageResponse> {
+  return apiRequest<MessageResponse>("/api/v1/auth/password", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
 }

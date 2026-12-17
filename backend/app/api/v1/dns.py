@@ -304,6 +304,24 @@ async def _execute_audited_pihole_mutation(
             outcome_details=_format_pihole_outcome_error(exc),
         )
         raise mapped_exc from exc
+    except ValueError as exc:
+        await _record_dns_outcome(
+            session=session,
+            admin_id=admin_id,
+            action=action,
+            target_type=target_type,
+            target_id=safe_target_id,
+            intent_id=intent_id,
+            outcome="failed",
+            outcome_details={
+                "error_type": type(exc).__name__,
+                "http_status": status.HTTP_422_UNPROCESSABLE_CONTENT,
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:
         logger.exception("Unexpected error during Pi-hole operation '%s'.", action)
         await _record_dns_outcome(

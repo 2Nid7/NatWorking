@@ -142,4 +142,71 @@ describe("DnsControlPanel", () => {
     expect(onToggle).not.toHaveBeenCalled();
     expect(onRefreshGravity).not.toHaveBeenCalled();
   });
+
+  it("renders loading state, switches to unavailable state on error, and recovers after refresh", () => {
+    const onToggle = vi.fn();
+    const onRefreshGravity = vi.fn();
+
+    const { rerender } = render(
+      <DnsControlPanel
+        dnsStatus={null}
+        loading={true}
+        busy={false}
+        actionMessage={null}
+        error={null}
+        onToggle={onToggle}
+        onRefreshGravity={onRefreshGravity}
+      />
+    );
+
+    expect(screen.getByText("Loading live Pi-hole metrics...")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Live Pi-hole status is currently unavailable/i)
+    ).not.toBeInTheDocument();
+
+    // Failed initial load finishes with loading=false and error set
+    rerender(
+      <DnsControlPanel
+        dnsStatus={null}
+        loading={false}
+        busy={false}
+        actionMessage={null}
+        error="Pi-hole offline"
+        onToggle={onToggle}
+        onRefreshGravity={onRefreshGravity}
+      />
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "DNS service error: Pi-hole offline"
+    );
+    expect(
+      screen.getByText(
+        "Live Pi-hole status is currently unavailable. Use Refresh to retry."
+      )
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Loading live Pi-hole metrics...")
+    ).not.toBeInTheDocument();
+
+    // Recovery after successful connectivity refresh
+    rerender(
+      <DnsControlPanel
+        dnsStatus={makeStatus({ enabled: true, domains_being_blocked: 90000 })}
+        loading={false}
+        busy={false}
+        actionMessage={null}
+        error={null}
+        onToggle={onToggle}
+        onRefreshGravity={onRefreshGravity}
+      />
+    );
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Live Pi-hole status is currently unavailable/i)
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Active")).toBeInTheDocument();
+    expect(screen.getByText("90,000")).toBeInTheDocument();
+  });
 });

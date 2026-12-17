@@ -3,11 +3,11 @@ Authentication service handling login verification, token issuance, and password
 """
 
 import uuid
-from typing import Tuple
+from typing import Optional, Tuple
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.core.security import (
     TokenValidationError,
     create_access_token,
@@ -30,8 +30,13 @@ from app.schemas.auth import TokenResponse, UserProfileResponse
 class AuthService:
     """Encapsulates user authentication workflows against PostgreSQL."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        app_settings: Optional[Settings] = None,
+    ) -> None:
         self._session = session
+        self._settings = app_settings if app_settings is not None else settings
 
     async def login(self, username: str, password: str) -> Tuple[TokenResponse, str]:
         """
@@ -68,14 +73,20 @@ class AuthService:
             raise
 
         access_token = create_access_token(
-            user_id=str(user.id), username=user.username, role=user.role
+            user_id=str(user.id),
+            username=user.username,
+            role=user.role,
+            app_settings=self._settings,
         )
-        refresh_token = create_refresh_token(user_id=str(user.id))
+        refresh_token = create_refresh_token(
+            user_id=str(user.id),
+            app_settings=self._settings,
+        )
 
         return (
             TokenResponse(
                 access_token=access_token,
-                expires_in_minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES,
+                expires_in_minutes=self._settings.ACCESS_TOKEN_EXPIRE_MINUTES,
                 user=UserProfileResponse.model_validate(user),
             ),
             refresh_token,
@@ -84,7 +95,11 @@ class AuthService:
     async def refresh(self, refresh_token: str) -> TokenResponse:
         """Validate an HttpOnly refresh cookie and issue a fresh access token."""
         try:
-            payload = decode_token(refresh_token, expected_type="refresh")
+            payload = decode_token(
+                refresh_token,
+                expected_type="refresh",
+                app_settings=self._settings,
+            )
             user_uuid = uuid.UUID(str(payload["sub"]))
         except (TokenValidationError, ValueError) as exc:
             raise HTTPException(
@@ -100,11 +115,14 @@ class AuthService:
             )
 
         access_token = create_access_token(
-            user_id=str(user.id), username=user.username, role=user.role
+            user_id=str(user.id),
+            username=user.username,
+            role=user.role,
+            app_settings=self._settings,
         )
         return TokenResponse(
             access_token=access_token,
-            expires_in_minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES,
+            expires_in_minutes=self._settings.ACCESS_TOKEN_EXPIRE_MINUTES,
             user=UserProfileResponse.model_validate(user),
         )
 

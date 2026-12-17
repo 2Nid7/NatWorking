@@ -6,32 +6,241 @@ import {
   updateFilterList,
 } from "../api/dnsApi";
 import type { FilterList, FilterListType } from "../types/dns";
+import { extractErrorMessage } from "../utils/errors";
 
 function makeListKey(listType: FilterListType, address: string): string {
   return `${listType}:${address}`;
 }
 
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message.trim().length > 0) {
-    return err.message;
+export const MAX_FILTER_LIST_URL_LENGTH = 2048;
+
+const LOCAL_HOSTNAMES = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+]);
+
+const LOCAL_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".localdomain",
+  ".lan",
+  ".home",
+  ".home.arpa",
+  ".intranet",
+  ".corp",
+  ".arpa",
+];
+
+const HOST_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const HOST_TLD_PATTERN = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
+
+function isUnsafeIpv4Bytes(octets: number[]): boolean {
+  if (octets.length !== 4 || octets.some((n) => n < 0 || n > 255)) {
+    return true;
   }
-  return fallback;
+  const [a, b, c] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 private
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast (224-239) & reserved/broadcast (240-255)
+  return false;
+}
+
+function expandIpv6ToHextets(host: string): number[] | null {
+  let working = host;
+  // Convert trailing embedded dotted IPv4 (e.g. ::ffff:127.0.0.1) to two hex groups.
+  const lastColon = working.lastIndexOf(":");
+  if (lastColon !== -1 && working.slice(lastColon + 1).includes(".")) {
+    const ipv4Part = working.slice(lastColon + 1);
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ipv4Part)) {
+      return null;
+    }
+    const octets = ipv4Part.split(".").map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const doubleColonParts = working.split("::");
+  if (doubleColonParts.length > 2) {
+    return null;
+  }
+
+  const left = doubleColonParts[0] ? doubleColonParts[0].split(":") : [];
+  const right =
+    doubleColonParts.length === 2 && doubleColonParts[1]
+      ? doubleColonParts[1].split(":")
+      : [];
+
+  const totalExplicit = left.length + right.length;
+  if (
+    (doubleColonParts.length === 1 && totalExplicit !== 8) ||
+    (doubleColonParts.length === 2 && totalExplicit >= 8)
+  ) {
+    return null;
+  }
+
+  const zeros = doubleColonParts.length === 2 ? new Array(8 - totalExplicit).fill("0") : [];
+  const fullParts = [...left, ...zeros, ...right];
+  if (fullParts.length !== 8) {
+    return null;
+  }
+
+  const hextets: number[] = [];
+  for (const part of fullParts) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) {
+      return null;
+    }
+    hextets.push(Number.parseInt(part, 16));
+  }
+  return hextets;
+}
+
+function isUnsafeIpv6(host: string): boolean {
+  const hextets = expandIpv6ToHextets(host);
+  if (hextets === null) {
+    return true;
+  }
+
+  const isAllZeroPrefix = hextets.slice(0, 7).every((h) => h === 0);
+  // Unspecified (::) and loopback (::1)
+  if (isAllZeroPrefix && (hextets[7] === 0 || hextets[7] === 1)) {
+    return true;
+  }
+  // ULA / unique local fc00::/7
+  if ((hextets[0] & 0xfe00) === 0xfc00) {
+    return true;
+  }
+  // Link-local fe80::/10 and deprecated site-local fec0::/10
+  if ((hextets[0] & 0xffc0) === 0xfe80 || (hextets[0] & 0xffc0) === 0xfec0) {
+    return true;
+  }
+  // Multicast ff00::/8
+  if ((hextets[0] & 0xff00) === 0xff00) {
+    return true;
+  }
+  // Documentation 2001:db8::/32
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0db8) {
+    return true;
+  }
+  // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
+  if (
+    hextets.slice(0, 5).every((h) => h === 0) &&
+    (hextets[5] === 0xffff || hextets[5] === 0x0000)
+  ) {
+    const embeddedOctets = [
+      (hextets[6] >> 8) & 0xff,
+      hextets[6] & 0xff,
+      (hextets[7] >> 8) & 0xff,
+      hextets[7] & 0xff,
+    ];
+    return isUnsafeIpv4Bytes(embeddedOctets);
+  }
+  // 6to4 2002::/16 embedded IPv4
+  if (hextets[0] === 0x2002) {
+    const embeddedOctets = [
+      (hextets[1] >> 8) & 0xff,
+      hextets[1] & 0xff,
+      (hextets[2] >> 8) & 0xff,
+      hextets[2] & 0xff,
+    ];
+    return isUnsafeIpv4Bytes(embeddedOctets);
+  }
+
+  return false;
 }
 
 /**
- * Basic client-side sanity check matching backend's HTTP/HTTPS requirement
- * before sending subscription URLs over the network.
+ * Early client-side check matching backend filter-list URL hardening rules.
+ * Backend schema validation remains authoritative.
  */
-function isValidSubscriptionUrl(rawUrl: string): boolean {
+export function isValidSubscriptionUrl(rawUrl: string): boolean {
+  const cleaned = rawUrl.trim();
+  if (
+    !cleaned ||
+    cleaned.length > MAX_FILTER_LIST_URL_LENGTH ||
+    /[\s\x00-\x1f\x7f]/.test(cleaned)
+  ) {
+    return false;
+  }
+
+  let parsed: URL;
   try {
-    const parsed = new URL(rawUrl);
-    return (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      Boolean(parsed.hostname)
-    );
+    parsed = new URL(cleaned);
   } catch {
     return false;
   }
+
+  if (parsed.protocol !== "https:") {
+    return false;
+  }
+
+  const authority = cleaned.slice("https://".length).split(/[/?#]/, 1)[0];
+  if (
+    !authority ||
+    authority.includes("@") ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    authority.endsWith(":") ||
+    parsed.port === "0"
+  ) {
+    return false;
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!rawHost || rawHost.includes("%")) {
+    return false;
+  }
+
+  const isBracketedIpv6 = rawHost.startsWith("[") && rawHost.endsWith("]");
+  const host = (isBracketedIpv6 ? rawHost.slice(1, -1) : rawHost).replace(
+    /\.$/,
+    ""
+  );
+  if (!host) {
+    return false;
+  }
+
+  if (isBracketedIpv6 || host.includes(":")) {
+    return !isUnsafeIpv6(host);
+  }
+
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const octets = host.split(".").map(Number);
+    return !isUnsafeIpv4Bytes(octets);
+  }
+
+  if (
+    LOCAL_HOSTNAMES.has(host) ||
+    LOCAL_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
+  ) {
+    return false;
+  }
+
+  if (host.length > 253) {
+    return false;
+  }
+
+  const labels = host.split(".");
+  return (
+    labels.length >= 2 &&
+    labels.every((label) => HOST_LABEL_PATTERN.test(label)) &&
+    HOST_TLD_PATTERN.test(labels[labels.length - 1])
+  );
 }
 
 /**
@@ -126,7 +335,7 @@ export const DnsFilterListsSection: React.FC = () => {
 
     if (!trimmedAddress || !isValidSubscriptionUrl(trimmedAddress)) {
       setActionError(
-        "Please enter a valid http:// or https:// filter list URL."
+        "Please enter a valid public https:// filter list URL."
       );
       return;
     }

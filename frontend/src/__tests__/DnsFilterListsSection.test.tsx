@@ -2,7 +2,11 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import * as dnsApi from "../api/dnsApi";
-import { DnsFilterListsSection } from "../components/DnsFilterListsSection";
+import {
+  DnsFilterListsSection,
+  MAX_FILTER_LIST_URL_LENGTH,
+  isValidSubscriptionUrl,
+} from "../components/DnsFilterListsSection";
 import type { FilterList } from "../types/dns";
 
 function makeFilterList(overrides: Partial<FilterList> = {}): FilterList {
@@ -138,7 +142,7 @@ describe("DnsFilterListsSection", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Add Subscription" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "Please enter a valid http:// or https:// filter list URL."
+      "Please enter a valid public https:// filter list URL."
     );
     expect(addSpy).not.toHaveBeenCalled();
 
@@ -421,5 +425,150 @@ describe("DnsFilterListsSection", () => {
     expect(
       screen.getByText("https://keep.example.org/list.txt")
     ).toBeInTheDocument();
+  });
+
+  it("enforces consistent client-side HTTPS and SSRF safeguards for filter-list URLs", async () => {
+    // Valid public HTTPS URLs pass
+    expect(isValidSubscriptionUrl("https://example.org/StevenBlack/hosts")).toBe(
+      true
+    );
+    expect(isValidSubscriptionUrl("https://1.1.1.1:8443/hosts.txt")).toBe(true);
+    expect(
+      isValidSubscriptionUrl("https://[2606:4700:4700::1111]/hosts.txt")
+    ).toBe(true);
+
+    // Unsafe URLs fail consistently with backend rules
+    const tooLong = `https://example.org/${"a".repeat(MAX_FILTER_LIST_URL_LENGTH)}`;
+    for (const badUrl of [
+      "http://example.org/hosts.txt",
+      "https://localhost/hosts.txt",
+      "https://sub.localhost/hosts.txt",
+      "https://pihole/hosts.txt",
+      "https://router.local/hosts.txt",
+      "https://internal.internal/hosts.txt",
+      "https://127.0.0.1/hosts.txt",
+      "https://10.0.0.1/hosts.txt",
+      "https://172.16.0.1/hosts.txt",
+      "https://192.168.1.1/hosts.txt",
+      "https://169.254.169.254/latest/meta-data",
+      "https://100.64.0.1/hosts.txt",
+      "https://0.0.0.0/hosts.txt",
+      "https://224.0.0.1/hosts.txt",
+      "https://[::1]/hosts.txt",
+      "https://[::]/hosts.txt",
+      "https://[fe80::1]/hosts.txt",
+      "https://[fc00::1]/hosts.txt",
+      "https://[::ffff:127.0.0.1]/hosts.txt",
+      "https://user:pass@example.org/hosts.txt",
+      "https://@example.org/hosts.txt",
+      "https://example.org:0/hosts.txt",
+      "https://example.org:/hosts.txt",
+      "https://example.org/my list.txt",
+      tooLong,
+    ]) {
+      expect(isValidSubscriptionUrl(badUrl), `Expected false for ${badUrl}`).toBe(
+        false
+      );
+    }
+
+    vi.spyOn(dnsApi, "fetchFilterLists").mockResolvedValue({ lists: [] });
+    const addSpy = vi.spyOn(dnsApi, "addFilterList");
+
+    render(<DnsFilterListsSection />);
+    await waitFor(() => {
+      expect(
+        screen.getByText("No filter list subscriptions configured yet.")
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText("Subscription URL"), {
+      target: { value: "http://example.org/hosts.txt" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add Subscription" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Please enter a valid public https:// filter list URL."
+    );
+    expect(addSpy).not.toHaveBeenCalled();
+  });
+
+  it("allows editing metadata and deleting an existing legacy HTTP subscription", async () => {
+    const legacyList = makeFilterList({
+      id: 42,
+      address: "http://legacy.example.org/hosts.txt",
+      type: "block",
+      comment: "Legacy HTTP rule",
+      enabled: true,
+    });
+    const updatedLegacy = makeFilterList({
+      ...legacyList,
+      comment: "Updated legacy comment",
+    });
+
+    vi.spyOn(dnsApi, "fetchFilterLists")
+      .mockResolvedValueOnce({ lists: [legacyList] })
+      .mockResolvedValueOnce({ lists: [updatedLegacy] })
+      .mockResolvedValueOnce({ lists: [] });
+    const updateSpy = vi
+      .spyOn(dnsApi, "updateFilterList")
+      .mockResolvedValueOnce(updatedLegacy);
+    const removeSpy = vi
+      .spyOn(dnsApi, "removeFilterList")
+      .mockResolvedValueOnce(undefined);
+
+    render(<DnsFilterListsSection />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("http://legacy.example.org/hosts.txt")
+      ).toBeInTheDocument();
+    });
+
+    // Edit metadata on legacy HTTP list
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Edit http://legacy.example.org/hosts.txt",
+      })
+    );
+    fireEvent.change(
+      screen.getByLabelText("Edit comment for http://legacy.example.org/hosts.txt"),
+      { target: { value: "Updated legacy comment" } }
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Save comment for http://legacy.example.org/hosts.txt",
+      })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Updated legacy comment")).toBeInTheDocument();
+    });
+    expect(updateSpy).toHaveBeenCalledWith({
+      address: "http://legacy.example.org/hosts.txt",
+      type: "block",
+      comment: "Updated legacy comment",
+    });
+
+    // Delete legacy HTTP list after confirmation
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Delete http://legacy.example.org/hosts.txt",
+      })
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Confirm delete http://legacy.example.org/hosts.txt",
+      })
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("No filter list subscriptions configured yet.")
+      ).toBeInTheDocument();
+    });
+    expect(removeSpy).toHaveBeenCalledWith({
+      address: "http://legacy.example.org/hosts.txt",
+      type: "block",
+    });
   });
 });

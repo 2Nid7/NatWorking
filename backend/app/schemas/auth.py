@@ -5,7 +5,7 @@ Pydantic schemas for authentication requests, token payloads, and user profiles.
 from datetime import datetime
 from typing import Optional
 import uuid
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -43,6 +43,31 @@ class PasswordChangeRequest(BaseModel):
 
     current_password: str = Field(..., min_length=1, max_length=256)
     new_password: str = Field(..., min_length=8, max_length=256)
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password(cls, value: str) -> str:
+        """
+        Require at least 8 non-whitespace characters without trimming or altering
+        the caller's exact password string before Argon2id hashing.
+        """
+        non_whitespace_count = sum(1 for ch in value if not ch.isspace())
+        if non_whitespace_count == 0:
+            raise ValueError("New password must not be blank or whitespace-only.")
+        if non_whitespace_count < 8:
+            raise ValueError(
+                "New password must contain at least 8 non-whitespace characters."
+            )
+        return value
+
+    @model_validator(mode="after")
+    def validate_password_differs(self) -> "PasswordChangeRequest":
+        """Reject no-op updates where the new password equals the current password."""
+        if self.new_password == self.current_password:
+            raise ValueError(
+                "New password must be different from your current password."
+            )
+        return self
 
 
 class MessageResponse(BaseModel):

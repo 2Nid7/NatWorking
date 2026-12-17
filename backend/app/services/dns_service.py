@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Literal, Optional, Sequence
 
 from app.integrations.pihole.base import _UNSET, DNSProvider, PiholeFilterList
+from app.integrations.pihole.exceptions import PiholeNotFoundError
 from app.schemas.dns import (
     DNSHealthResponse,
     DNSQueryEntryResponse,
@@ -25,6 +26,8 @@ from app.schemas.dns import (
     FilterListListResponse,
     FilterListResponse,
     GravityRefreshResponse,
+    filter_list_addresses_match,
+    validate_list_address,
 )
 
 
@@ -317,6 +320,20 @@ class DNSService:
         )
         return self._to_filter_list_response(created)
 
+    @staticmethod
+    def _find_matching_filter_list(
+        entries: Sequence[PiholeFilterList],
+        requested_address: str,
+    ) -> Optional[PiholeFilterList]:
+        """Match exact stored identifier first, falling back to host-normalized match."""
+        for entry in entries:
+            if entry.address == requested_address:
+                return entry
+        for entry in entries:
+            if filter_list_addresses_match(entry.address, requested_address):
+                return entry
+        return None
+
     async def update_filter_list(
         self,
         address: str,
@@ -326,12 +343,24 @@ class DNSService:
         enabled: Optional[bool] = None,
     ) -> FilterListResponse:
         """
-        Update an existing filter list subscription while preserving omitted fields.
-
-        Passes `_UNSET` when `comment` was omitted so existing comments remain intact.
+        Update metadata on an existing filter list subscription while preserving
+        the existing subscription address and omitted fields.
         """
+        existing_entries = await self._provider.list_filter_lists(list_type=list_type)
+        matched = self._find_matching_filter_list(existing_entries, address)
+        if matched is None:
+            try:
+                validate_list_address(address)
+            except ValueError as exc:
+                raise ValueError(
+                    "Only existing filter-list subscriptions may use non-HTTPS or restricted addresses."
+                ) from exc
+            raise PiholeNotFoundError(
+                f"Pi-hole {list_type} list '{address}' was not found."
+            )
+
         updated = await self._provider.update_filter_list(
-            address=address,
+            address=matched.address,
             list_type=list_type,
             groups=groups,
             comment=comment,
@@ -344,7 +373,23 @@ class DNSService:
         address: str,
         list_type: Literal["allow", "block"] = "block",
     ) -> bool:
-        """Delete a Pi-hole filter list subscription. Returns False if not found."""
+        """
+        Delete an existing Pi-hole filter list subscription after verifying it exists.
+
+        Permits removal of legacy HTTP subscriptions already registered in Pi-hole
+        while rejecting unsubscribed arbitrary non-HTTPS/restricted URLs before delete.
+        """
+        existing_entries = await self._provider.list_filter_lists(list_type=list_type)
+        matched = self._find_matching_filter_list(existing_entries, address)
+        if matched is None:
+            try:
+                validate_list_address(address)
+            except ValueError as exc:
+                raise ValueError(
+                    "Only existing filter-list subscriptions may use non-HTTPS or restricted addresses."
+                ) from exc
+            return False
+
         return await self._provider.delete_filter_list(
-            address=address, list_type=list_type
+            address=matched.address, list_type=list_type
         )

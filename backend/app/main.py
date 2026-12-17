@@ -9,8 +9,11 @@ startup/shutdown lifespan without relying on shared global pools.
 from contextlib import asynccontextmanager
 import logging
 from typing import AsyncIterator, Optional
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.api.v1.router import api_v1_router
@@ -168,6 +171,35 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
 
     # Mount all version 1 API endpoints under /api/v1 first so API routes keep top priority.
     application.include_router(api_v1_router)
+
+    @application.exception_handler(RequestValidationError)
+    async def sanitized_validation_exception_handler(
+        _request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        """
+        Return HTTP 422 validation errors without echoing raw submitted `input` values.
+
+        Stripping `input` prevents passwords (such as `current_password` and
+        `new_password`) or malformed JSON payloads from leaking back in error JSON.
+        """
+        sanitized_errors = []
+        for err in exc.errors():
+            entry = {k: v for k, v in err.items() if k != "input"}
+            if isinstance(entry.get("ctx"), dict):
+                entry["ctx"] = {
+                    ctx_k: str(ctx_v) if isinstance(ctx_v, Exception) else ctx_v
+                    for ctx_k, ctx_v in entry["ctx"].items()
+                }
+            sanitized_errors.append(jsonable_encoder(entry))
+        return JSONResponse(
+            status_code=getattr(
+                status,
+                "HTTP_422_UNPROCESSABLE_CONTENT",
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+            ),
+            content={"detail": sanitized_errors},
+        )
 
     # Register compiled React SPA static hosting only when SERVE_FRONTEND=True
     # (default in production; omitted in development where Vite serves on :5173).

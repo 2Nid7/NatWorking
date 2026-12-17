@@ -64,3 +64,14 @@
    - Required secrets: `POSTGRES_PASSWORD`, `JWT_SECRET_KEY`, `PIHOLE_API_PASSWORD`, `INITIAL_ADMIN_PASSWORD`.
 4. **TLS for Dashboard:**
    - Nginx supports HTTPS on the LAN (using a self-signed or local CA certificate) so admin login credentials are never sent in plaintext over Wi-Fi.
+
+### 4.1 Reverse-Proxy & TLS Deployment Note (Planned for W3.3)
+- **Canonical Host & Scheme Forwarding:** TLS-terminating reverse proxies (Nginx/Caddy) placed in front of FastAPI must forward canonical `Host` and scheme information so `/api/v1/auth/refresh` same-origin validation aligns with the browser's `Origin`.
+- **Explicit `CORS_ORIGINS` Fallback:** If scheme forwarding is not enabled on the backend proxy hop, the public HTTPS dashboard origin (for example `https://lanshield.local`) must be listed explicitly in `CORS_ORIGINS`.
+- **Trusted Proxy Boundary:** Forwarded headers (`X-Forwarded-For`, `X-Forwarded-Proto`) must only be trusted from explicitly configured reverse-proxy IPs—never from arbitrary LAN or external clients.
+- **Secure Refresh Cookies:** `COOKIE_SECURE` must be `true` whenever `APP_ENV=production` (enforced automatically by backend configuration validation).
+
+### 4.2 Password Management & Session Behavior (W3.1 Step 3)
+- **Validation Rules:** `PUT /api/v1/auth/password` requires a non-empty `current_password` (1–256 characters), requires `new_password` to contain 8–256 characters with at least 8 non-whitespace characters, rejects `new_password == current_password`, and never trims or mutates submitted password strings prior to Argon2id verification/hashing. HTTP `422` validation errors omit raw `input` values so submitted passwords are never echoed back.
+- **Rate Limiting:** Password changes use an independent bounded sliding-window rate limiter (`password_change_rate_limiter`: 5 attempts per 15 minutes per client IP), isolated from login and refresh rate limits.
+- **Session Retention & Revocation Scope:** After a successful password update, the caller's current browser session remains signed in (neither the in-memory access token nor the `HttpOnly` refresh cookie is cleared). Existing access and refresh tokens issued to other browsers/sessions are **not** revoked on password change and remain valid until natural expiry; server-side `token_version`-based cross-session revocation is deferred to a future database migration step.

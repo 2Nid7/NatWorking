@@ -42,7 +42,11 @@ from app.integrations.pihole.exceptions import (
     PiholeError,
     PiholeNotFoundError,
 )
-from app.schemas.dns import validate_domain_value, validate_list_address
+from app.schemas.dns import (
+    validate_domain_value,
+    validate_existing_list_address,
+    validate_list_address,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -284,8 +288,13 @@ def _validate_domain_for_kind(domain: str, kind: Literal["exact", "regex"]) -> s
 
 
 def _validate_list_address(address: str) -> str:
-    """Validate an HTTP/HTTPS filter list subscription URL safely."""
+    """Validate a new public HTTPS filter list subscription URL safely."""
     return validate_list_address(address)
+
+
+def _validate_existing_list_address(address: str) -> str:
+    """Validate lookup syntax for an existing filter list without rewriting it."""
+    return validate_existing_list_address(address)
 
 
 def _parse_group_ids(raw_groups: Any) -> List[int]:
@@ -1421,14 +1430,24 @@ class PiholeV6Adapter(DNSProvider):
         Update a filter list via `PUT /api/lists/{list}?type=allow|block` while
         preserving omitted `comment`, `groups`, and `enabled` values.
         """
-        validated_address = _validate_list_address(address)
+        validated_address = _validate_existing_list_address(address)
         validated_type = _validate_list_type(list_type)
         encoded_address = _encode_path_segment(validated_address)
 
+        try:
+            validate_list_address(validated_address)
+            is_strict_https = True
+        except ValueError:
+            is_strict_https = False
+
         existing: Optional[PiholeFilterList] = None
-        if groups is None or comment is _UNSET or enabled is None:
+        if not is_strict_https or groups is None or comment is _UNSET or enabled is None:
             existing = await self._get_filter_list(validated_address, validated_type)
             if existing is None:
+                if not is_strict_https:
+                    raise ValueError(
+                        "Only existing filter-list subscriptions may use non-HTTPS or restricted addresses."
+                    )
                 raise PiholeNotFoundError(
                     f"Pi-hole {validated_type} list '{validated_address}' was not found."
                 )
@@ -1486,8 +1505,22 @@ class PiholeV6Adapter(DNSProvider):
         list_type: Literal["allow", "block"] = "block",
     ) -> bool:
         """Delete a filter list via `DELETE /api/lists/{list}?type=allow|block`."""
-        validated_address = _validate_list_address(address)
+        validated_address = _validate_existing_list_address(address)
         validated_type = _validate_list_type(list_type)
+
+        try:
+            validate_list_address(validated_address)
+            is_strict_https = True
+        except ValueError:
+            is_strict_https = False
+
+        if not is_strict_https:
+            existing = await self._get_filter_list(validated_address, validated_type)
+            if existing is None:
+                raise ValueError(
+                    "Only existing filter-list subscriptions may use non-HTTPS or restricted addresses."
+                )
+
         encoded_address = _encode_path_segment(validated_address)
 
         response = await self._request(

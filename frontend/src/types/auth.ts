@@ -23,3 +23,12 @@ export interface LoginPayload {
   username: string;
   password: string;
 }
+
+export interface PasswordChangePayload {
+  current_password: string;
+  new_password: string;
+}
+
+export interface MessageResponse {
+  message: string;
+}

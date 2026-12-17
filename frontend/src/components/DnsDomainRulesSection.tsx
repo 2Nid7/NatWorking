@@ -6,21 +6,12 @@ import {
   updateDomainRule,
 } from "../api/dnsApi";
 import type { DomainRule, DomainRuleRouteType } from "../types/dns";
+import { extractErrorMessage } from "../utils/errors";
 
 const TAB_LABELS: Record<DomainRuleRouteType, string> = {
   block: "Blocklist",
   allow: "Allowlist",
 };
-
-/**
- * Extract a clear error message from thrown API or network errors.
- */
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message.trim().length > 0) {
-    return err.message;
-  }
-  return fallback;
-}
 
 interface DnsDomainRulesSectionProps {
   /** Monotonic counter incremented when external actions (e.g. query logs) add a rule. */

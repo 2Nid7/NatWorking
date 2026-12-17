@@ -7,12 +7,12 @@ longer-lived refresh tokens.
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Literal
+from typing import Any, Dict, Literal, Optional
 import jwt
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 
 # Configure Argon2id as the sole password hashing algorithm
 _password_hash = PasswordHash((Argon2Hasher(),))
@@ -32,10 +32,16 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
     return _password_hash.verify(plain_password, password_hash)
 
 
-def create_access_token(user_id: str, username: str, role: str) -> str:
+def create_access_token(
+    user_id: str,
+    username: str,
+    role: str,
+    app_settings: Optional[Settings] = None,
+) -> str:
     """Create a signed, short-lived JWT access token for API authorization."""
+    active_settings = app_settings if app_settings is not None else settings
     now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    expires_at = now + timedelta(minutes=active_settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     payload: Dict[str, Any] = {
         "sub": user_id,
         "username": username,
@@ -44,24 +50,38 @@ def create_access_token(user_id: str, username: str, role: str) -> str:
         "iat": now,
         "exp": expires_at,
     }
-    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return jwt.encode(
+        payload,
+        active_settings.JWT_SECRET_KEY,
+        algorithm=active_settings.JWT_ALGORITHM,
+    )
 
 
-def create_refresh_token(user_id: str) -> str:
+def create_refresh_token(
+    user_id: str,
+    app_settings: Optional[Settings] = None,
+) -> str:
     """Create a signed refresh token stored inside an HttpOnly cookie."""
+    active_settings = app_settings if app_settings is not None else settings
     now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    expires_at = now + timedelta(days=active_settings.REFRESH_TOKEN_EXPIRE_DAYS)
     payload: Dict[str, Any] = {
         "sub": user_id,
         "type": "refresh",
         "iat": now,
         "exp": expires_at,
     }
-    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return jwt.encode(
+        payload,
+        active_settings.JWT_SECRET_KEY,
+        algorithm=active_settings.JWT_ALGORITHM,
+    )
 
 
 def decode_token(
-    token: str, expected_type: Literal["access", "refresh"]
+    token: str,
+    expected_type: Literal["access", "refresh"],
+    app_settings: Optional[Settings] = None,
 ) -> Dict[str, Any]:
     """
     Verify a JWT signature, expiration, and token type (`access` vs `refresh`).
@@ -69,11 +89,12 @@ def decode_token(
     Raises:
         TokenValidationError: If validation fails for any reason.
     """
+    active_settings = app_settings if app_settings is not None else settings
     try:
         payload = jwt.decode(
             token,
-            settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM],
+            active_settings.JWT_SECRET_KEY,
+            algorithms=[active_settings.JWT_ALGORITHM],
         )
     except jwt.PyJWTError as exc:
         raise TokenValidationError("Invalid or expired authentication token.") from exc

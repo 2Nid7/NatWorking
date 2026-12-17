@@ -6,7 +6,7 @@ import React, {
   useState,
 } from "react";
 import * as authApi from "../api/authApi";
-import { setAccessToken } from "../api/client";
+import { setAccessToken, setOnSessionExpired } from "../api/client";
 import type { LoginPayload, UserProfile } from "../types/auth";
 
 interface AuthContextValue {
@@ -29,6 +29,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     let isMounted = true;
+
+    // Clear React auth state if automatic token refresh fails mid-session.
+    setOnSessionExpired(() => {
+      if (isMounted) {
+        setUser((prev) => (prev === null ? prev : null));
+      }
+    });
 
     async function restoreSession() {
       try {
@@ -54,6 +61,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => {
       isMounted = false;
+      setOnSessionExpired(null);
     };
   }, []);
 
@@ -64,6 +72,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const logout = useCallback(async () => {
+    // Clear in-memory auth state and advance authEpoch immediately so any
+    // in-flight token refresh finishes as stale and cannot restore the session.
+    setAccessToken(null);
+    setUser(null);
     try {
       await authApi.logout();
     } finally {

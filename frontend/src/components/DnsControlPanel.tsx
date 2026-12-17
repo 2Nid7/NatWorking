@@ -15,6 +15,7 @@ export const PAUSE_DURATION_OPTIONS: ReadonlyArray<PauseDurationOption> = [
 
 interface DnsControlPanelProps {
   dnsStatus: DNSStatusResponse | null;
+  loading?: boolean;
   busy: boolean;
   actionMessage: string | null;
   error: string | null;
@@ -31,6 +32,7 @@ interface DnsControlPanelProps {
  */
 export const DnsControlPanel: React.FC<DnsControlPanelProps> = ({
   dnsStatus,
+  loading = false,
   busy,
   actionMessage,
   error,
@@ -77,8 +79,15 @@ export const DnsControlPanel: React.FC<DnsControlPanelProps> = ({
   }
 
   return (
-    <section className="section">
-      <h2>DNS Filtering Control</h2>
+    <section className="section" aria-busy={loading || busy}>
+      <div className="section-header">
+        <div>
+          <h2>DNS Filtering Control</h2>
+          <p className="muted section-subtitle">
+            Monitor Pi-hole blocking status, schedule temporary pauses, or trigger a manual Gravity update.
+          </p>
+        </div>
+      </div>
       {error && (
         <div className="alert-error" role="alert">
           DNS service error: {error}
@@ -222,8 +231,14 @@ export const DnsControlPanel: React.FC<DnsControlPanelProps> = ({
             </div>
           )}
         </div>
-      ) : (
+      ) : loading ? (
         <p className="muted">Loading live Pi-hole metrics...</p>
+      ) : (
+        <div className="empty-state">
+          <p className="muted">
+            Live Pi-hole status is currently unavailable. Use Refresh to retry.
+          </p>
+        </div>
       )}
     </section>
   );

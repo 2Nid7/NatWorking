@@ -3,11 +3,14 @@ Focused tests for Task W2.2: Production configuration, security guardrails,
 API documentation toggles, same-origin CORS hardening, and idempotent logging.
 """
 
+from datetime import datetime, timezone
 import io
 import logging
 from pathlib import Path
 import secrets
 import sys
+from unittest.mock import AsyncMock, patch
+import uuid
 import httpx
 from pydantic import ValidationError
 import pytest
@@ -19,7 +22,11 @@ from app.core.logging import (
     _NOISY_THIRD_PARTY_LOGGERS,
     configure_logging,
 )
+from app.core.rate_limit import login_rate_limiter, refresh_rate_limiter
+from app.core.security import decode_token, hash_password
+from app.db.session import get_db_session
 from app.main import create_app
+from app.models.user import User
 
 
 def _make_strong_test_jwt_secret() -> str:
@@ -38,6 +45,7 @@ def test_development_config_preserves_compatible_defaults() -> None:
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
+    assert dev_settings.COOKIE_SECURE is False
     assert dev_settings.resolved_frontend_dist_dir == (ROOT_DIR / "frontend" / "dist").resolve()
 
 
@@ -82,6 +90,7 @@ def test_production_accepts_strong_jwt_secret_and_applies_safe_defaults() -> Non
     assert prod_settings.is_production is True
     assert prod_settings.SERVE_FRONTEND is True
     assert prod_settings.ENABLE_API_DOCS is False
+    assert prod_settings.COOKIE_SECURE is True
     assert prod_settings.cors_origins_list == []
     assert prod_settings.resolved_frontend_dist_dir == (ROOT_DIR / "frontend" / "dist").resolve()
 
@@ -248,6 +257,7 @@ def test_copied_env_example_scenario_for_dev_and_production(
         "ENABLE_API_DOCS",
         "FRONTEND_DIST_DIR",
         "JWT_SECRET_KEY",
+        "COOKIE_SECURE",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -260,6 +270,7 @@ def test_copied_env_example_scenario_for_dev_and_production(
     assert dev_settings.APP_ENV == "development"
     assert dev_settings.SERVE_FRONTEND is False
     assert dev_settings.ENABLE_API_DOCS is True
+    assert dev_settings.COOKIE_SECURE is False
     assert dev_settings.cors_origins_list == [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
@@ -289,6 +300,7 @@ def test_copied_env_example_scenario_for_dev_and_production(
     assert prod_settings.APP_ENV == "production"
     assert prod_settings.SERVE_FRONTEND is True
     assert prod_settings.ENABLE_API_DOCS is False
+    assert prod_settings.COOKIE_SECURE is True
     assert prod_settings.cors_origins_list == []
 
 
@@ -422,5 +434,129 @@ def test_repeated_logging_init_keeps_single_handler_and_valid_formatter(
     assert len(managed_after) == 1
     assert managed_after[0].formatter is not None
     assert managed_after[0].formatter._fmt == _LOG_FORMAT
+
+
+def test_production_rejects_explicit_cookie_secure_false() -> None:
+    """Production configuration must fail fast if COOKIE_SECURE is explicitly False."""
+    strong_secret = _make_strong_test_jwt_secret()
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            JWT_SECRET_KEY=strong_secret,
+            COOKIE_SECURE=False,
+        )
+
+    assert "COOKIE_SECURE" in str(exc_info.value)
+    assert strong_secret not in str(exc_info.value)
+
+
+async def test_login_and_refresh_use_active_app_settings_for_cookie_and_token_lifetimes(
+    isolated_logging_state: None,
+) -> None:
+    """
+    Login, refresh, and token validation must honor `request.app.state.settings`
+    (COOKIE_SECURE, REFRESH_TOKEN_EXPIRE_DAYS, ACCESS_TOKEN_EXPIRE_MINUTES, JWT_SECRET_KEY).
+    """
+    custom_secret = _make_strong_test_jwt_secret()
+    custom_prod_settings = Settings(
+        _env_file=None,
+        APP_ENV="production",
+        JWT_SECRET_KEY=custom_secret,
+        ACCESS_TOKEN_EXPIRE_MINUTES=7,
+        REFRESH_TOKEN_EXPIRE_DAYS=3,
+    )
+    assert custom_prod_settings.COOKIE_SECURE is True
+
+    test_app = create_app(custom_prod_settings)
+    user_id = uuid.uuid4()
+    admin_user = User(
+        id=user_id,
+        username="prod_admin",
+        email="admin@lanshield.local",
+        password_hash=hash_password("ProdAdminPass123!"),
+        role="admin",
+        is_active=True,
+        created_at=datetime.now(timezone.utc),
+    )
+
+    mock_session = AsyncMock()
+
+    async def override_db():
+        yield mock_session
+
+    login_rate_limiter.reset()
+    refresh_rate_limiter.reset()
+    test_app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        with (
+            patch(
+                "app.services.auth_service.get_user_by_username",
+                new=AsyncMock(return_value=admin_user),
+            ),
+            patch(
+                "app.services.auth_service.get_user_by_id",
+                new=AsyncMock(return_value=admin_user),
+            ),
+            patch(
+                "app.api.deps.get_user_by_id",
+                new=AsyncMock(return_value=admin_user),
+            ),
+        ):
+            transport = httpx.ASGITransport(app=test_app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="https://lanshield.local"
+            ) as client:
+                login_res = await client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "prod_admin", "password": "ProdAdminPass123!"},
+                )
+                assert login_res.status_code == 200
+                body = login_res.json()
+                assert body["expires_in_minutes"] == 7
+
+                set_cookie_header = login_res.headers.get("set-cookie", "")
+                lowered_cookie = set_cookie_header.lower()
+                assert "lanshield_refresh_token=" in lowered_cookie
+                assert "; secure" in lowered_cookie
+                assert "; httponly" in lowered_cookie
+                assert f"max-age={3 * 24 * 60 * 60}" in lowered_cookie
+
+                refresh_cookie = login_res.cookies.get("lanshield_refresh_token")
+                assert refresh_cookie is not None
+
+                access_payload = decode_token(
+                    body["access_token"],
+                    expected_type="access",
+                    app_settings=custom_prod_settings,
+                )
+                refresh_payload = decode_token(
+                    refresh_cookie,
+                    expected_type="refresh",
+                    app_settings=custom_prod_settings,
+                )
+                assert int(access_payload["exp"]) - int(access_payload["iat"]) == 7 * 60
+                assert int(refresh_payload["exp"]) - int(refresh_payload["iat"]) == 3 * 86400
+
+                refresh_res = await client.post(
+                    "/api/v1/auth/refresh",
+                    headers={"Origin": "https://lanshield.local"},
+                    cookies={"lanshield_refresh_token": refresh_cookie},
+                )
+                assert refresh_res.status_code == 200
+                refreshed_token = refresh_res.json()["access_token"]
+
+                me_res = await client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {refreshed_token}"},
+                )
+                assert me_res.status_code == 200
+                assert me_res.json()["username"] == "prod_admin"
+    finally:
+        login_rate_limiter.reset()
+        refresh_rate_limiter.reset()
+        test_app.dependency_overrides.clear()
 
 

@@ -1725,3 +1725,300 @@ async def test_dns_outcome_audit_failure_preserves_response_and_rolls_back_only_
             assert "Simulated bad Pi-hole password" not in auth_502_res.text
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_filter_list_url_validation_hardening_and_all_crud_routes() -> None:
+    """Authoritative HTTPS/SSRF hardening accepts valid public URLs and rejects unsafe inputs."""
+    import pytest
+    from app.schemas.dns import MAX_FILTER_LIST_URL_LENGTH, validate_list_address
+
+    # 1. Valid public HTTPS subscription URLs & safe normalization
+    assert (
+        validate_list_address("  HTTPS://Example.ORG/StevenBlack/Hosts.txt?raw=1  ")
+        == "https://example.org/StevenBlack/Hosts.txt?raw=1"
+    )
+    assert (
+        validate_list_address("https://1.1.1.1:8443/hosts.txt")
+        == "https://1.1.1.1:8443/hosts.txt"
+    )
+    assert (
+        validate_list_address("https://[2606:4700:4700:0000::1111]/hosts.txt")
+        == "https://[2606:4700:4700::1111]/hosts.txt"
+    )
+    assert (
+        validate_list_address("https://xn--bcher-kva.example/list.txt")
+        == "https://xn--bcher-kva.example/list.txt"
+    )
+
+    # 2. Unsafe/malformed URLs rejected by `validate_list_address`
+    too_long_url = "https://example.org/" + ("a" * MAX_FILTER_LIST_URL_LENGTH)
+    invalid_urls = [
+        "",
+        "   ",
+        "http://example.org/hosts.txt",
+        "ftp://example.org/hosts.txt",
+        "file:///etc/hosts",
+        "javascript:alert(1)",
+        "https://example.org/my list.txt",
+        "https://example.org/list\n.txt",
+        "https://example.org/list\x00.txt",
+        "https://example.org/list\x7f.txt",
+        too_long_url,
+        "https://user:pass@example.org/hosts.txt",
+        "https://token@example.org/hosts.txt",
+        "https://@example.org/hosts.txt",
+        "https:///hosts.txt",
+        "https://localhost/hosts.txt",
+        "https://localhost./hosts.txt",
+        "https://sub.localhost/hosts.txt",
+        "https://pihole/hosts.txt",
+        "https://router.local/hosts.txt",
+        "https://api.internal/hosts.txt",
+        "https://nas.lan/hosts.txt",
+        "https://device.home.arpa/hosts.txt",
+        "https://127.0.0.1/hosts.txt",
+        "https://10.0.0.1/hosts.txt",
+        "https://172.16.0.10/hosts.txt",
+        "https://192.168.1.50/hosts.txt",
+        "https://169.254.169.254/latest/meta-data",
+        "https://100.64.0.1/hosts.txt",
+        "https://0.0.0.0/hosts.txt",
+        "https://224.0.0.1/hosts.txt",
+        "https://240.0.0.1/hosts.txt",
+        "https://2130706433/hosts.txt",
+        "https://0x7f.0.0.1/hosts.txt",
+        "https://0177.0.0.1/hosts.txt",
+        "https://[::1]/hosts.txt",
+        "https://[::]/hosts.txt",
+        "https://[fe80::1]/hosts.txt",
+        "https://[fe80::1%eth0]/hosts.txt",
+        "https://[fc00::1]/hosts.txt",
+        "https://[fd12:3456:789a::1]/hosts.txt",
+        "https://[ff02::1]/hosts.txt",
+        "https://[::ffff:127.0.0.1]/hosts.txt",
+        "https://[::ffff:192.168.1.10]/hosts.txt",
+        "https://[::ffff:169.254.169.254]/hosts.txt",
+        "https://[2002:7f00:0001::1]/hosts.txt",
+        "https://example.org:/hosts.txt",
+        "https://example.org:0/hosts.txt",
+        "https://example.org:65536/hosts.txt",
+        "https://example.org:abc/hosts.txt",
+        "https://bad_host.example/hosts.txt",
+        "https://-bad.example/hosts.txt",
+        "https://example.123/hosts.txt",
+    ]
+    for bad_url in invalid_urls:
+        with pytest.raises(ValueError):
+            validate_list_address(bad_url)
+
+    # 3. Create (POST) rejects ALL unsafe/HTTP URLs before auditing or calling Pi-hole,
+    #    while PATCH/DELETE reject malformed/credential/non-HTTP(S) URLs at schema time.
+    events: List[str] = []
+    spy_provider = _SpyDNSProvider(events)
+    audit_mock = AsyncMock()
+    mock_session = AsyncMock()
+
+    async def override_db():
+        yield mock_session
+
+    app.dependency_overrides[get_dns_provider] = lambda: spy_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+    app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with patch("app.api.v1.dns.record_audit_log", new=audit_mock):
+                for bad_url in (
+                    "http://example.org/hosts.txt",
+                    "https://127.0.0.1/hosts.txt",
+                    "https://localhost/hosts.txt",
+                    "https://[::1]/hosts.txt",
+                    "https://user:pass@example.org/hosts.txt",
+                    "https://169.254.169.254/latest/meta-data",
+                ):
+                    post_res = await client.post(
+                        "/api/v1/dns/lists",
+                        json={"address": bad_url, "type": "block"},
+                    )
+                    assert post_res.status_code == 422
+
+                # Malformed/credential/non-HTTP URLs rejected on PATCH & DELETE at schema time
+                for syntax_bad in (
+                    "ftp://example.org/hosts.txt",
+                    "https://user:pass@example.org/hosts.txt",
+                    "https://example.org:0/hosts.txt",
+                    "https://example.org/bad list.txt",
+                ):
+                    patch_res = await client.patch(
+                        "/api/v1/dns/lists",
+                        json={"address": syntax_bad, "type": "block", "enabled": False},
+                    )
+                    delete_res = await client.request(
+                        "DELETE",
+                        "/api/v1/dns/lists",
+                        json={"address": syntax_bad, "type": "block"},
+                    )
+                    assert patch_res.status_code == 422
+                    assert delete_res.status_code == 422
+
+                assert audit_mock.await_count == 0
+                assert spy_provider.mutation_calls == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_legacy_http_filter_list_update_delete_and_existence_checks() -> None:
+    """
+    Verify operation-specific validation and Pi-hole existence matching for
+    legacy HTTP subscriptions vs unsubscribed arbitrary URLs.
+    """
+    events: List[str] = []
+    spy_provider = _SpyDNSProvider(events)
+    legacy_addr = "http://Legacy.Example.ORG/Path/Hosts.txt?V=1#Frag"
+    spy_provider.filter_lists[f"block:{legacy_addr}"] = PiholeFilterList(
+        id=99,
+        address=legacy_addr,
+        list_type="block",
+        comment="Legacy HTTP list",
+        groups=[0, 2],
+        enabled=True,
+    )
+
+    recorded_audits: List[Dict[str, Any]] = []
+    mock_session = AsyncMock()
+
+    async def tracked_record_audit_log(**kwargs: Any) -> Any:
+        entry_id = uuid.uuid4()
+        recorded_audits.append({"id": entry_id, **kwargs})
+        events.append(f"audit:{kwargs['details']['phase']}")
+        return type("AuditEntry", (), {"id": entry_id})()
+
+    async def tracked_commit() -> None:
+        events.append(f"commit:{recorded_audits[-1]['details']['phase']}")
+
+    mock_session.commit.side_effect = tracked_commit
+
+    async def override_db():
+        yield mock_session
+
+    app.dependency_overrides[get_dns_provider] = lambda: spy_provider
+    app.dependency_overrides[require_admin] = _fake_admin_user
+    app.dependency_overrides[get_db_session] = override_db
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with patch(
+                "app.api.v1.dns.record_audit_log",
+                side_effect=tracked_record_audit_log,
+            ):
+                # 1. Creating an HTTP subscription remains rejected (422), zero Pi-hole/audit calls
+                create_http = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": "http://example.org/new.txt", "type": "block"},
+                )
+                assert create_http.status_code == 422
+                assert spy_provider.mutation_calls == []
+                assert recorded_audits == []
+
+                # 2. Creating a valid public HTTPS subscription succeeds (201)
+                create_https = await client.post(
+                    "/api/v1/dns/lists",
+                    json={"address": "https://example.org/NewList.txt", "type": "block"},
+                )
+                assert create_https.status_code == 201
+                assert create_https.json()["address"] == "https://example.org/NewList.txt"
+
+                # 3. Updating metadata on existing legacy HTTP list via host-normalized lookup succeeds,
+                #    preserving Pi-hole's exact identifier, case-sensitive path/query/fragment, and groups
+                events.clear()
+                recorded_audits.clear()
+                spy_provider.mutation_calls.clear()
+                patch_legacy = await client.patch(
+                    "/api/v1/dns/lists",
+                    json={
+                        "address": "http://legacy.example.org/Path/Hosts.txt?V=1#Frag",
+                        "type": "block",
+                        "comment": "Updated legacy note",
+                    },
+                )
+                assert patch_legacy.status_code == 200
+                assert patch_legacy.json()["address"] == legacy_addr
+                assert patch_legacy.json()["comment"] == "Updated legacy note"
+                assert patch_legacy.json()["enabled"] is True
+                assert patch_legacy.json()["groups"] == [0, 2]
+
+                # 4. Path, query, and fragment remain case/value-sensitive (wrong casing does not match)
+                spy_provider.mutation_calls.clear()
+                wrong_path_case = await client.patch(
+                    "/api/v1/dns/lists",
+                    json={
+                        "address": "http://legacy.example.org/path/hosts.txt?V=1#Frag",
+                        "type": "block",
+                        "enabled": False,
+                    },
+                )
+                wrong_fragment = await client.request(
+                    "DELETE",
+                    "/api/v1/dns/lists",
+                    json={
+                        "address": "http://legacy.example.org/Path/Hosts.txt?V=1",
+                        "type": "block",
+                    },
+                )
+                assert wrong_path_case.status_code == 422
+                assert wrong_fragment.status_code == 422
+                assert spy_provider.mutation_calls == []
+
+                # 5. Deleting an arbitrary unsubscribed URL (HTTP or private IP) is rejected (422)
+                #    and never calls provider.delete_filter_list
+                for unsubscribed_bad in (
+                    "http://arbitrary.example.org/not-in-pihole.txt",
+                    "https://127.0.0.1/not-in-pihole.txt",
+                    "http://192.168.1.50/not-in-pihole.txt",
+                ):
+                    spy_provider.mutation_calls.clear()
+                    bad_del = await client.request(
+                        "DELETE",
+                        "/api/v1/dns/lists",
+                        json={"address": unsubscribed_bad, "type": "block"},
+                    )
+                    assert bad_del.status_code == 422
+                    assert spy_provider.mutation_calls == []
+
+                # 6. Deleting a nonexistent valid public HTTPS subscription returns 404
+                #    and never calls provider.delete_filter_list
+                spy_provider.mutation_calls.clear()
+                missing_https = await client.request(
+                    "DELETE",
+                    "/api/v1/dns/lists",
+                    json={"address": "https://missing.example.org/hosts.txt", "type": "block"},
+                )
+                assert missing_https.status_code == 404
+                assert spy_provider.mutation_calls == []
+
+                # 7. Deleting the existing legacy HTTP subscription succeeds (204)
+                #    and commits audit intent strictly before calling Pi-hole delete
+                events.clear()
+                recorded_audits.clear()
+                spy_provider.mutation_calls.clear()
+                del_legacy = await client.request(
+                    "DELETE",
+                    "/api/v1/dns/lists",
+                    json={
+                        "address": "http://legacy.example.org/Path/Hosts.txt?V=1#Frag",
+                        "type": "block",
+                    },
+                )
+                assert del_legacy.status_code == 204
+                assert events == [
+                    "audit:intent",
+                    "commit:intent",
+                    "pihole:delete_filter_list",
+                    "audit:outcome",
+                    "commit:outcome",
+                ]
+                assert f"block:{legacy_addr}" not in spy_provider.filter_lists
+    finally:
+        app.dependency_overrides.clear()

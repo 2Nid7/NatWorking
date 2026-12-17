@@ -1,9 +1,15 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import React from "react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
+import { getAccessToken, setAccessToken } from "../api/client";
 import * as authApi from "../api/authApi";
 import * as dnsApi from "../api/dnsApi";
 import * as healthApi from "../api/healthApi";
+import { LandingPage } from "../pages/LandingPage";
+import type { DNSStatusResponse } from "../types/dns";
+import type { HealthResponse } from "../types/health";
 
 describe("LANShield Auth and Dashboard", () => {
   beforeEach(() => {
@@ -227,6 +233,431 @@ describe("LANShield Auth and Dashboard", () => {
       });
       expect(domainRulesSpy).toHaveBeenCalledTimes(2);
       expect(screen.getAllByText("telemetry.example.com").length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it("redirects back to login cleanly without loops when mid-session token refresh fails", async () => {
+    vi.spyOn(authApi, "refreshSession").mockResolvedValueOnce({
+      access_token: "initial-jwt",
+      token_type: "bearer",
+      expires_in_minutes: 30,
+      user: {
+        id: "user-1",
+        username: "admin",
+        email: null,
+        role: "admin",
+        is_active: true,
+        created_at: "2026-11-28T16:00:00Z",
+        last_login_at: null,
+      },
+    });
+    vi.spyOn(healthApi, "fetchHealthStatus").mockResolvedValue({
+      status: "ok",
+      service: "LANShield",
+      environment: "development",
+      database: "connected",
+      pihole_integration: "connected",
+      timestamp: "2026-11-28T16:00:00Z",
+    });
+    vi.spyOn(dnsApi, "fetchDnsStatus").mockResolvedValue({
+      enabled: true,
+      status: "enabled",
+      timer_seconds: null,
+      total_queries: 10,
+      blocked_queries: 2,
+      percent_blocked: 20,
+      domains_being_blocked: 1000,
+      active_clients: 1,
+    });
+    vi.spyOn(dnsApi, "fetchDomainRules").mockResolvedValue({ rules: [] });
+    vi.spyOn(dnsApi, "fetchFilterLists").mockResolvedValue({ lists: [] });
+    vi.spyOn(dnsApi, "fetchDnsStats").mockResolvedValue({
+      total_queries: 10,
+      blocked_queries: 2,
+      allowed_queries: 8,
+      forwarded_queries: 6,
+      cached_queries: 2,
+      percent_blocked: 20,
+      unique_domains: 4,
+      domains_being_blocked: 1000,
+      active_clients: 1,
+      blocking_enabled: true,
+    });
+    vi.spyOn(dnsApi, "fetchTopDomains").mockResolvedValue({
+      permitted: [],
+      blocked: [],
+      limit: 10,
+    });
+    vi.spyOn(dnsApi, "fetchTopClients").mockResolvedValue({
+      total_clients: [],
+      blocked_clients: [],
+      limit: 10,
+    });
+    vi.spyOn(dnsApi, "fetchDnsQueries").mockResolvedValue({
+      queries: [],
+      total_records: 0,
+      filtered_records: 0,
+      limit: 50,
+      offset: 0,
+      cursor: null,
+      earliest_timestamp: null,
+    });
+
+    const toggleSpy = vi
+      .spyOn(dnsApi, "toggleDnsBlocking")
+      .mockImplementationOnce(async () => {
+        // Simulate client.ts experiencing a 401 -> failed refresh -> clearing token & calling onSessionExpired
+        const fetchMock = vi
+          .fn()
+          .mockResolvedValueOnce(
+            new Response(JSON.stringify({ detail: "Expired" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            })
+          )
+          .mockResolvedValueOnce(
+            new Response(JSON.stringify({ detail: "Refresh expired" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        vi.stubGlobal("fetch", fetchMock);
+        const { apiRequest } = await import("../api/client");
+        return apiRequest("/api/v1/dns/toggle", {
+          method: "POST",
+          body: JSON.stringify({ enabled: false, duration_seconds: 300 }),
+        });
+      });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "LANShield" })).toBeInTheDocument();
+    });
+    expect(getAccessToken()).toBe("initial-jwt");
+
+    fireEvent.click(screen.getByRole("button", { name: "Pause 5 Min" }));
+
+    await waitFor(() => {
+      expect(toggleSpy).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByRole("heading", { name: "Sign in to LANShield" })
+      ).toBeInTheDocument();
+    });
+    expect(getAccessToken()).toBeNull();
+    setAccessToken(null);
+  });
+
+  it("enforces dashboard section hierarchy, single initial connectivity fetch, independent refresh, and stale/unmount protection", async () => {
+    vi.spyOn(authApi, "refreshSession").mockResolvedValueOnce({
+      access_token: "dashboard-jwt",
+      token_type: "bearer",
+      expires_in_minutes: 30,
+      user: {
+        id: "user-1",
+        username: "admin",
+        email: null,
+        role: "admin",
+        is_active: true,
+        created_at: "2026-12-17T10:00:00Z",
+        last_login_at: null,
+      },
+    });
+
+    const healthSpy = vi
+      .spyOn(healthApi, "fetchHealthStatus")
+      .mockResolvedValueOnce({
+        status: "ok",
+        service: "LANShield",
+        environment: "production",
+        database: "connected",
+        pihole_integration: "disconnected",
+        timestamp: "2026-12-17T10:00:00Z",
+      });
+
+    const dnsStatusSpy = vi
+      .spyOn(dnsApi, "fetchDnsStatus")
+      .mockRejectedValueOnce(new Error("Pi-hole offline"));
+
+    const domainRulesSpy = vi
+      .spyOn(dnsApi, "fetchDomainRules")
+      .mockResolvedValue({ rules: [] });
+    const filterListsSpy = vi
+      .spyOn(dnsApi, "fetchFilterLists")
+      .mockResolvedValue({ lists: [] });
+    const statsSpy = vi.spyOn(dnsApi, "fetchDnsStats").mockResolvedValue({
+      total_queries: 0,
+      blocked_queries: 0,
+      allowed_queries: 0,
+      forwarded_queries: 0,
+      cached_queries: 0,
+      percent_blocked: 0,
+      unique_domains: 0,
+      domains_being_blocked: 0,
+      active_clients: 0,
+      blocking_enabled: true,
+    });
+    const topDomainsSpy = vi.spyOn(dnsApi, "fetchTopDomains").mockResolvedValue({
+      permitted: [],
+      blocked: [],
+      limit: 10,
+    });
+    const topClientsSpy = vi.spyOn(dnsApi, "fetchTopClients").mockResolvedValue({
+      total_clients: [],
+      blocked_clients: [],
+      limit: 10,
+    });
+    const queriesSpy = vi.spyOn(dnsApi, "fetchDnsQueries").mockResolvedValue({
+      queries: [],
+      total_records: 0,
+      filtered_records: 0,
+      limit: 50,
+      offset: 0,
+      cursor: null,
+      earliest_timestamp: null,
+    });
+
+    const { unmount } = render(<App />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Live Pi-hole status is currently unavailable. Use Refresh to retry."
+        )
+      ).toBeInTheDocument();
+    });
+
+    // Initial mount calls health & status exactly once, removes obsolete roadmap, shows new subtitle
+    expect(healthSpy).toHaveBeenCalledTimes(1);
+    expect(dnsStatusSpy).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByRole("heading", { name: "Upcoming Architecture Modules" })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Monitor and manage network-wide DNS filtering/i)
+    ).toBeInTheDocument();
+
+    // Verify finalized dashboard section hierarchy order
+    const h2Order = screen
+      .getAllByRole("heading", { level: 2 })
+      .map((heading) => heading.textContent);
+    expect(h2Order).toEqual([
+      "System Connectivity",
+      "DNS Filtering Control",
+      "DNS Activity Statistics",
+      "Recent DNS Query Logs",
+      "Domain Allowlist & Blocklist",
+      "Filter List Subscriptions",
+    ]);
+
+    const connectivityRegion = screen.getByRole("region", {
+      name: "System Connectivity",
+    });
+
+    const statsCallsBefore = statsSpy.mock.calls.length;
+    const topDomainsCallsBefore = topDomainsSpy.mock.calls.length;
+    const topClientsCallsBefore = topClientsSpy.mock.calls.length;
+    const queriesCallsBefore = queriesSpy.mock.calls.length;
+    const rulesCallsBefore = domainRulesSpy.mock.calls.length;
+    const listsCallsBefore = filterListsSpy.mock.calls.length;
+
+    let resolveRefreshHealth!: (value: HealthResponse) => void;
+    let resolveRefreshDns!: (value: DNSStatusResponse) => void;
+
+    healthSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRefreshHealth = resolve;
+        })
+    );
+    dnsStatusSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRefreshDns = resolve;
+        })
+    );
+
+    fireEvent.click(within(connectivityRegion).getByRole("button", { name: "Refresh" }));
+
+    const refreshingBtn = within(connectivityRegion).getByRole("button", {
+      name: "Refreshing...",
+    });
+    expect(refreshingBtn).toBeDisabled();
+
+    resolveRefreshHealth({
+      status: "ok",
+      service: "LANShield",
+      environment: "production",
+      database: "connected",
+      pihole_integration: "connected",
+      timestamp: "2026-12-17T10:01:00Z",
+    });
+    resolveRefreshDns({
+      enabled: true,
+      status: "enabled",
+      timer_seconds: null,
+      total_queries: 77,
+      blocked_queries: 11,
+      percent_blocked: 14.3,
+      domains_being_blocked: 55000,
+      active_clients: 3,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("55,000")).toBeInTheDocument();
+      expect(
+        within(connectivityRegion).getByRole("button", { name: "Refresh" })
+      ).toBeEnabled();
+    });
+
+    // Connectivity refresh must NOT re-fetch lower dashboard sections
+    expect(healthSpy).toHaveBeenCalledTimes(2);
+    expect(dnsStatusSpy).toHaveBeenCalledTimes(2);
+    expect(statsSpy).toHaveBeenCalledTimes(statsCallsBefore);
+    expect(topDomainsSpy).toHaveBeenCalledTimes(topDomainsCallsBefore);
+    expect(topClientsSpy).toHaveBeenCalledTimes(topClientsCallsBefore);
+    expect(queriesSpy).toHaveBeenCalledTimes(queriesCallsBefore);
+    expect(domainRulesSpy).toHaveBeenCalledTimes(rulesCallsBefore);
+    expect(filterListsSpy).toHaveBeenCalledTimes(listsCallsBefore);
+
+    // Unmount with an in-flight refresh should not throw or leak state updates
+    let resolveUnmountedHealth!: (value: HealthResponse) => void;
+    healthSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUnmountedHealth = resolve;
+        })
+    );
+    dnsStatusSpy.mockResolvedValueOnce({
+      enabled: true,
+      status: "enabled",
+      timer_seconds: null,
+      total_queries: 99,
+      blocked_queries: 15,
+      percent_blocked: 15.1,
+      domains_being_blocked: 99000,
+      active_clients: 4,
+    });
+
+    fireEvent.click(within(connectivityRegion).getByRole("button", { name: "Refresh" }));
+    unmount();
+    resolveUnmountedHealth({
+      status: "ok",
+      service: "LANShield",
+      environment: "production",
+      database: "connected",
+      pihole_integration: "connected",
+      timestamp: "2026-12-17T10:02:00Z",
+    });
+
+    setAccessToken(null);
+  });
+
+  it("ignores stale dashboard connectivity responses when an earlier request resolves after a newer one", async () => {
+    let resolveFirstDns!: (value: DNSStatusResponse) => void;
+    let resolveSecondDns!: (value: DNSStatusResponse) => void;
+
+    vi.spyOn(healthApi, "fetchHealthStatus").mockResolvedValue({
+      status: "ok",
+      service: "LANShield",
+      environment: "production",
+      database: "connected",
+      pihole_integration: "connected",
+      timestamp: "2026-12-17T10:00:00Z",
+    });
+
+    vi.spyOn(dnsApi, "fetchDnsStatus")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstDns = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecondDns = resolve;
+          })
+      );
+
+    vi.spyOn(dnsApi, "fetchDomainRules").mockResolvedValue({ rules: [] });
+    vi.spyOn(dnsApi, "fetchFilterLists").mockResolvedValue({ lists: [] });
+    vi.spyOn(dnsApi, "fetchDnsStats").mockResolvedValue({
+      total_queries: 0,
+      blocked_queries: 0,
+      allowed_queries: 0,
+      forwarded_queries: 0,
+      cached_queries: 0,
+      percent_blocked: 0,
+      unique_domains: 0,
+      domains_being_blocked: 0,
+      active_clients: 0,
+      blocking_enabled: true,
+    });
+    vi.spyOn(dnsApi, "fetchTopDomains").mockResolvedValue({
+      permitted: [],
+      blocked: [],
+      limit: 10,
+    });
+    vi.spyOn(dnsApi, "fetchTopClients").mockResolvedValue({
+      total_clients: [],
+      blocked_clients: [],
+      limit: 10,
+    });
+    vi.spyOn(dnsApi, "fetchDnsQueries").mockResolvedValue({
+      queries: [],
+      total_records: 0,
+      filtered_records: 0,
+      limit: 50,
+      offset: 0,
+      cursor: null,
+      earliest_timestamp: null,
+    });
+
+    render(
+      <React.StrictMode>
+        <MemoryRouter>
+          <LandingPage />
+        </MemoryRouter>
+      </React.StrictMode>
+    );
+
+    await waitFor(() => {
+      expect(resolveFirstDns).toBeDefined();
+      expect(resolveSecondDns).toBeDefined();
+    });
+
+    // Newer request resolves first
+    resolveSecondDns({
+      enabled: true,
+      status: "enabled",
+      timer_seconds: null,
+      total_queries: 20,
+      blocked_queries: 5,
+      percent_blocked: 25,
+      domains_being_blocked: 22222,
+      active_clients: 2,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("22,222")).toBeInTheDocument();
+    });
+
+    // Stale first request resolves later and must not overwrite newer state
+    resolveFirstDns({
+      enabled: false,
+      status: "disabled",
+      timer_seconds: null,
+      total_queries: 10,
+      blocked_queries: 1,
+      percent_blocked: 10,
+      domains_being_blocked: 11111,
+      active_clients: 1,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("22,222")).toBeInTheDocument();
+      expect(screen.queryByText("11,111")).not.toBeInTheDocument();
     });
   });
 });

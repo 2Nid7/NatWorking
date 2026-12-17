@@ -6,10 +6,11 @@ administrators with a valid JWT access token can view or modify DNS controls.
 """
 
 import uuid
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.security import TokenValidationError, decode_token
 from app.db.session import get_db_session
 from app.models.user import User
@@ -20,6 +21,7 @@ _bearer_scheme = HTTPBearer(auto_error=False)
 
 
 async def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
     session: AsyncSession = Depends(get_db_session),
 ) -> User:
@@ -31,8 +33,14 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    active_settings = getattr(app_state, "settings", None) or settings
     try:
-        payload = decode_token(credentials.credentials, expected_type="access")
+        payload = decode_token(
+            credentials.credentials,
+            expected_type="access",
+            app_settings=active_settings,
+        )
         user_uuid = uuid.UUID(str(payload["sub"]))
     except (TokenValidationError, ValueError) as exc:
         raise HTTPException(

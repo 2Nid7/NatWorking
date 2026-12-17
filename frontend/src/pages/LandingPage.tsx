@@ -11,45 +11,57 @@ import { DnsFilterListsSection } from "../components/DnsFilterListsSection";
 import { DnsQueryLogSection } from "../components/DnsQueryLogSection";
 import { DnsStatisticsSection } from "../components/DnsStatisticsSection";
 import { StatusCard } from "../components/StatusCard";
-import { useAuth } from "../context/AuthContext";
 import type { DNSStatusResponse } from "../types/dns";
 import type { HealthResponse } from "../types/health";
+import { extractErrorMessage } from "../utils/errors";
 
 /**
- * Initial LANShield dashboard landing page.
+ * Main LANShield dashboard page rendered inside `AppShell` (`/`).
  *
- * Queries `/api/v1/health` and `/api/v1/dns/status` from FastAPI to display
- * live PostgreSQL and Pi-hole connectivity along with DNS filtering controls.
+ * Queries `/api/v1/health` and `/api/v1/dns/status` concurrently on mount and
+ * via the System Connectivity `Refresh` action while keeping statistics, query
+ * logs, domain rules, and filter-list subscriptions independently self-contained.
  */
-
 export const LandingPage: React.FC = () => {
-  const { user, logout } = useAuth();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [dnsStatus, setDnsStatus] = useState<DNSStatusResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [dnsError, setDnsError] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
-  const busyRef = useRef<boolean>(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   // Incremented after successful quick Block/Allow actions to refresh domain rules.
   const [domainRuleRefreshKey, setDomainRuleRefreshKey] = useState<number>(0);
 
+  const busyRef = useRef<boolean>(false);
+  // Guard against stale async connectivity responses or state updates after unmount.
+  const latestDashboardRequestIdRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+
   const loadDashboard = useCallback(async () => {
+    const requestId = ++latestDashboardRequestIdRef.current;
+    setLoading(true);
+
     try {
       const [healthData, dnsData] = await Promise.allSettled([
         fetchHealthStatus(),
         fetchDnsStatus(),
       ]);
 
+      if (
+        !isMountedRef.current ||
+        requestId !== latestDashboardRequestIdRef.current
+      ) {
+        return;
+      }
+
       if (healthData.status === "fulfilled") {
         setHealth(healthData.value);
         setError(null);
       } else {
         setError(
-          healthData.reason instanceof Error
-            ? healthData.reason.message
-            : "Backend unreachable"
+          extractErrorMessage(healthData.reason, "Backend unreachable")
         );
       }
 
@@ -58,18 +70,27 @@ export const LandingPage: React.FC = () => {
         setDnsError(null);
       } else {
         setDnsError(
-          dnsData.reason instanceof Error
-            ? dnsData.reason.message
-            : "Pi-hole metrics unavailable"
+          extractErrorMessage(dnsData.reason, "Pi-hole metrics unavailable")
         );
       }
     } finally {
-      setLoading(false);
+      if (
+        isMountedRef.current &&
+        requestId === latestDashboardRequestIdRef.current
+      ) {
+        setHasLoadedOnce(true);
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     loadDashboard();
+
+    return () => {
+      isMountedRef.current = false;
+    };
   }, [loadDashboard]);
 
   async function handleToggle(enabled: boolean, durationSeconds?: number) {
@@ -85,6 +106,9 @@ export const LandingPage: React.FC = () => {
         enabled,
         duration_seconds: durationSeconds ?? null,
       });
+      if (!isMountedRef.current) {
+        return;
+      }
       setDnsStatus(updated);
       setActionMessage(
         enabled
@@ -96,10 +120,17 @@ export const LandingPage: React.FC = () => {
             : "DNS filtering disabled."
       );
     } catch (err) {
-      setDnsError(err instanceof Error ? err.message : "Failed to toggle DNS filtering");
+      if (!isMountedRef.current) {
+        return;
+      }
+      setDnsError(
+        extractErrorMessage(err, "Failed to toggle DNS filtering")
+      );
     } finally {
       busyRef.current = false;
-      setBusy(false);
+      if (isMountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -113,14 +144,25 @@ export const LandingPage: React.FC = () => {
     setDnsError(null);
     try {
       const result = await refreshGravity();
+      if (!isMountedRef.current) {
+        return;
+      }
       setActionMessage(`Gravity sync complete: ${result.message}`);
       const updated = await fetchDnsStatus();
+      if (!isMountedRef.current) {
+        return;
+      }
       setDnsStatus(updated);
     } catch (err) {
-      setDnsError(err instanceof Error ? err.message : "Gravity update failed");
+      if (!isMountedRef.current) {
+        return;
+      }
+      setDnsError(extractErrorMessage(err, "Gravity update failed"));
     } finally {
       busyRef.current = false;
-      setBusy(false);
+      if (isMountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -132,27 +174,40 @@ export const LandingPage: React.FC = () => {
   const piholeTone = health?.pihole_integration === "connected" ? "ok" : "warn";
 
   return (
-    <main className="page-container">
-      <header className="hero">
-        <div className="hero-top">
-          <span className="badge">Stage 2 — Authenticated Control Plane</span>
-          <div className="user-bar">
-            <span className="muted">Signed in as <strong>{user?.username}</strong></span>
-            <button type="button" className="btn btn-secondary" onClick={logout}>
-              Logout
-            </button>
-          </div>
-        </div>
+    <>
+      <section className="hero">
         <h1>LANShield</h1>
         <p>
-          Centralized network-wide DNS filtering management system built with
-          FastAPI, React, TypeScript, PostgreSQL, and Pi-hole.
+          Monitor and manage network-wide DNS filtering, blocking rules,
+          subscription lists, and live query activity.
         </p>
-      </header>
+      </section>
 
-      <section className="section">
-        <h2>System Connectivity</h2>
-        {loading && <p className="muted">Checking backend, database, and Pi-hole status...</p>}
+      <section
+        className="section"
+        aria-labelledby="system-connectivity-heading"
+        aria-busy={loading}
+      >
+        <div className="section-header">
+          <div>
+            <h2 id="system-connectivity-heading">System Connectivity</h2>
+            <p className="muted section-subtitle">
+              Live FastAPI backend, PostgreSQL database, and Pi-hole engine reachability.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={loading}
+            onClick={loadDashboard}
+          >
+            {loading && hasLoadedOnce ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+
+        {loading && !hasLoadedOnce && (
+          <p className="muted">Checking backend, database, and Pi-hole status...</p>
+        )}
         {error && (
           <div className="alert-error" role="alert">
             Backend connection failed: {error}
@@ -182,6 +237,7 @@ export const LandingPage: React.FC = () => {
       </section>
 
       <DnsControlPanel
+        loading={loading}
         dnsStatus={dnsStatus}
         busy={busy}
         actionMessage={actionMessage}
@@ -190,24 +246,13 @@ export const LandingPage: React.FC = () => {
         onRefreshGravity={handleRefreshGravity}
       />
 
-      <DnsDomainRulesSection refreshTrigger={domainRuleRefreshKey} />
-
-      <DnsFilterListsSection />
-
       <DnsStatisticsSection />
 
       <DnsQueryLogSection onDomainRuleChanged={handleDomainRuleChanged} />
 
-      <section className="section">
-        <h2>Upcoming Architecture Modules</h2>
-        <ul className="module-list">
-          <li>User Authentication &amp; Protected Admin Endpoints</li>
-          <li>Blocklist &amp; Allowlist Management</li>
-          <li>LAN Device Discovery (IPv4 &amp; IPv6) &amp; Device Policies</li>
-          <li>DNS Activity Monitoring &amp; Dashboard Analytics</li>
-          <li>OTT Compatibility Research (YouTube, Prime Video, JioHotstar, Smart TVs)</li>
-        </ul>
-      </section>
-    </main>
+      <DnsDomainRulesSection refreshTrigger={domainRuleRefreshKey} />
+
+      <DnsFilterListsSection />
+    </>
   );
 };

@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
-    COOKIE_SECURE: bool = False
+    COOKIE_SECURE: Optional[bool] = None
     INITIAL_ADMIN_USERNAME: str = "admin"
     INITIAL_ADMIN_EMAIL: Optional[str] = None
     INITIAL_ADMIN_PASSWORD: str = Field(default="", repr=False)
@@ -164,6 +164,13 @@ class Settings(BaseSettings):
             self.ENABLE_API_DOCS = not in_prod
         if self.CORS_ORIGINS is None:
             self.CORS_ORIGINS = "" if in_prod else _DEV_DEFAULT_CORS_ORIGINS
+        if self.COOKIE_SECURE is None:
+            self.COOKIE_SECURE = in_prod
+        elif in_prod and not self.COOKIE_SECURE:
+            raise ValueError(
+                "Production configuration error: COOKIE_SECURE cannot be false when "
+                "APP_ENV='production'. Serve LANShield behind HTTPS with COOKIE_SECURE=true."
+            )
 
         # Never allow wildcard `*` CORS origins alongside cookie/JWT authentication.
         if "*" in [item.strip() for item in self.CORS_ORIGINS.split(",") if item.strip()]:
